@@ -13,8 +13,10 @@ class BootAndPackageReceiver : BroadcastReceiver() {
             PrivilegeManager.init(context)
             AppRepository.init(context)
             val settings = AppRepository.settings.value
-            AutoUpdateWorker.schedulePeriodic(context, settings.backgroundIntervalMinutes)
             if (settings.zeroTouchBackgroundUpdate) {
+                AutoUpdateWorker.schedulePeriodic(
+                    context, settings.backgroundIntervalMinutes, settings.wifiOnlyBackgroundUpdates
+                )
                 AutoUpdateWorker.triggerImmediateBackgroundCheck(context)
             }
         }

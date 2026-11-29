@@ -74,4 +74,6 @@
         <item quantity="other">%d updates ready</item>
     </plurals>
     <string name="source_added_check_failed">Added %1$s. Release check failed: %2$s</string>
+    <string name="credential_save_failed">Could not save the credential securely.</string>
+    <string name="configuration_import_failed">Could not import the configuration.</string>
 </resources>

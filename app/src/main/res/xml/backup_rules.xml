@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<full-backup-content>
+    <exclude domain="sharedpref" path="obtainmond_master_keyset_prefs.xml" />
+    <exclude domain="sharedpref" path="obtainmond_secrets_enc.xml" />
+    <exclude domain="file" path="obtainmond_settings.json" />
+    <exclude domain="file" path="obtainmond_settings.json.bak" />
+    <exclude domain="file" path="obtainmond_settings.json.new" />
+</full-backup-content>

@@ -1257,7 +1257,9 @@ private fun SecurityVerificationSubPage(
                         value = vtKeyInput,
                         onValueChange = {
                             vtKeyInput = it
-                            AppRepository.updateVirusTotalApiKey(it)
+                            if (!AppRepository.updateVirusTotalApiKey(it)) {
+                                Toast.makeText(context, R.string.credential_save_failed, Toast.LENGTH_SHORT).show()
+                            }
                         },
                         placeholder = { Text("Enter VirusTotal x-apikey...") },
                         visualTransformation = if (revealKey) VisualTransformation.None else PasswordVisualTransformation(),
@@ -1595,7 +1597,14 @@ private fun ImportExportSubPage(
                 Button(
                     onClick = {
                         scope.launch {
-                            val count = AppRepository.importConfigurationJson(importJsonText)
+                            val count = try {
+                                AppRepository.importConfigurationJson(importJsonText)
+                            } catch (e: kotlinx.coroutines.CancellationException) {
+                                throw e
+                            } catch (_: Exception) {
+                                Toast.makeText(context, R.string.configuration_import_failed, Toast.LENGTH_SHORT).show()
+                                return@launch
+                            }
                             showImportDialog = false
                             importJsonText = ""
                             Toast.makeText(context, "Imported $count app(s)", Toast.LENGTH_SHORT).show()
@@ -1662,7 +1671,9 @@ private fun GitHubNetworkSubPage(
                         value = githubTokenInput,
                         onValueChange = {
                             githubTokenInput = it
-                            AppRepository.updateGitHubTokenInput(it)
+                            if (!AppRepository.updateGitHubTokenInput(it)) {
+                                Toast.makeText(context, R.string.credential_save_failed, Toast.LENGTH_SHORT).show()
+                            }
                         },
                         placeholder = { Text("ghp_... (raises rate limit to 5,000 req/hr)") },
                         visualTransformation = if (revealTokens) VisualTransformation.None else PasswordVisualTransformation(),
@@ -1683,7 +1694,9 @@ private fun GitHubNetworkSubPage(
                         value = gitlabTokenInput,
                         onValueChange = {
                             gitlabTokenInput = it
-                            AppRepository.updateGitLabToken(it)
+                            if (!AppRepository.updateGitLabToken(it)) {
+                                Toast.makeText(context, R.string.credential_save_failed, Toast.LENGTH_SHORT).show()
+                            }
                         },
                         placeholder = { Text(stringResource(R.string.gitlab_token_placeholder)) },
                         visualTransformation = if (revealTokens) VisualTransformation.None else PasswordVisualTransformation(),

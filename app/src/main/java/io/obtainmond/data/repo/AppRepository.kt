@@ -23,6 +23,7 @@ import io.obtainmond.security.ApkSignatureVerifier
 import io.obtainmond.security.HttpFetchResponse
 import io.obtainmond.security.SplitBundleExtractor
 import io.obtainmond.security.SupplyChainVerifier
+import io.obtainmond.security.readBoundedMetadata
 import io.obtainmond.worker.AutoUpdateWorker
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -301,30 +302,30 @@ object AppRepository {
         return secretStore.load().githubTokens.joinToString("\n")
     }
 
-    fun updateGitHubTokenInput(rawInput: String) {
-        if (!::secretStore.isInitialized) return
+    fun updateGitHubTokenInput(rawInput: String): Boolean = runCatching {
+        check(::secretStore.isInitialized)
         val current = secretStore.load()
         secretStore.save(current.copy(githubTokens = parseTokenPoolInput(rawInput)))
         refreshSecretStatus()
-    }
+    }.isSuccess
 
     fun getGitLabToken(): String = if (::secretStore.isInitialized) secretStore.load().gitlabToken else ""
 
-    fun updateGitLabToken(rawToken: String) {
-        if (!::secretStore.isInitialized) return
+    fun updateGitLabToken(rawToken: String): Boolean = runCatching {
+        check(::secretStore.isInitialized)
         val current = secretStore.load()
         secretStore.save(current.copy(gitlabToken = rawToken.trim()))
         refreshSecretStatus()
-    }
+    }.isSuccess
 
     fun getVirusTotalApiKey(): String = if (::secretStore.isInitialized) secretStore.load().virusTotalApiKey else ""
 
-    fun updateVirusTotalApiKey(rawKey: String) {
-        if (!::secretStore.isInitialized) return
+    fun updateVirusTotalApiKey(rawKey: String): Boolean = runCatching {
+        check(::secretStore.isInitialized)
         val current = secretStore.load()
         secretStore.save(current.copy(virusTotalApiKey = rawKey.trim()))
         refreshSecretStatus()
-    }
+    }.isSuccess
 
     internal fun resolveEffectiveDownloadUrl(
         rawDownloadUrl: String,
@@ -929,7 +930,7 @@ object AppRepository {
             val rb = Request.Builder().url(url)
             headers.forEach { (k, v) -> rb.header(k, v) }
             httpClient.newCall(rb.build()).execute().use { resp ->
-                HttpFetchResponse(resp.code, resp.body.string())
+                HttpFetchResponse(resp.code, resp.body.readBoundedMetadata())
             }
         }
 
@@ -1086,7 +1087,7 @@ object AppRepository {
             if (!resp.isSuccessful) {
                 throw IllegalStateException("RuStore download-link failed with HTTP ${resp.code}")
             }
-            val root = json.parseToJsonElement(resp.body.string()).jsonObject
+            val root = json.parseToJsonElement(resp.body.readBoundedMetadata()).jsonObject
             val bodyObj = root["body"]?.jsonObject ?: root
             val urls = bodyObj["downloadUrls"]?.jsonArray
             val resolved = urls?.firstOrNull()?.jsonObject?.get("url")?.jsonPrimitive?.content
@@ -1296,8 +1297,8 @@ object AppRepository {
                 return@withContext false
             }
             val installedCerts = ApkSignatureVerifier.getInstalledPackageCertSha256s(appContext, realPackageId)
-            val unpinnedFirstInstall = installedCerts.isEmpty() && currentApp.pinnedSigningCertSha256.isBlank()
-            if (unpinnedFirstInstall && (!allowFirstInstallPrompt || isBackground)) {
+            val requiresFirstInstallConfirmation = installedCerts.isEmpty()
+            if (requiresFirstInstallConfirmation && (!allowFirstInstallPrompt || isBackground)) {
                 return@withContext false
             }
             if (obbFiles.isNotEmpty()) {
@@ -1408,7 +1409,7 @@ object AppRepository {
                 targetPackageId = realPackageId,
                 settings = currentSettings,
                 allowDowngrade = currentApp.allowDowngrade,
-                requireUserConfirmation = unpinnedFirstInstall
+                requireUserConfirmation = requiresFirstInstallConfirmation
             )
 
             if (installOutcome.installPending) {
@@ -1662,55 +1663,78 @@ object AppRepository {
         outcome.isSuccess
     }
 
-    /**
-     * Exports tracked apps and settings in Obtainium/Obtainmond compatible JSON format.
-     */
-    fun exportConfigurationJson(): String {
-        return json.encodeToString(_apps.value)
-    }
+    /** Exports source configuration without locally verified package state. */
+    fun exportConfigurationJson(): String =
+        json.encodeToString(_apps.value.map { portableSource(it) })
 
-    /**
-     * Imports either an Obtainmond JSON array or a legacy Obtainium `{ "apps": [...] }` export.
-     */
-    suspend fun importConfigurationJson(rawJson: String): Int = withContext(Dispatchers.IO) {
+    private fun portableSource(app: TrackedApp): TrackedApp = TrackedApp(
+        id = app.id,
+        expectedPackageId = app.expectedPackageId,
+        name = app.name,
+        author = app.author,
+        url = app.url,
+        includePrereleases = app.includePrereleases,
+        trackOnly = app.trackOnly,
+        onDemandOnly = app.onDemandOnly,
+        silentAutoUpdate = false,
+        apkFilterRegex = app.apkFilterRegex,
+        versionExtractionRegex = app.versionExtractionRegex,
+        categories = app.categories,
+        folders = app.folders
+    )
+
+    internal fun decodeImportedSources(rawJson: String): List<TrackedApp> {
+        require(rawJson.length <= 2 * 1024 * 1024) { "Configuration exceeds the import size limit." }
         val trimmed = rawJson.trim()
-        val importedApps = mutableListOf<TrackedApp>()
-
-        val validPkgRegex = Regex("^[a-zA-Z][a-zA-Z0-9_]*(\\.[a-zA-Z0-9_]+)+$")
-        runCatching {
-            if (trimmed.startsWith("[")) {
-                val decoded = json.decodeFromString<List<TrackedApp>>(trimmed)
-                importedApps.addAll(decoded.filter { validPkgRegex.matches(it.id) })
-            } else {
-                val root = json.parseToJsonElement(trimmed).jsonObject
-                val appsArr = root["apps"]?.jsonArray.orEmpty()
-                for (el in appsArr) {
-                    val obj = el.jsonObject
-                    val url = obj["url"]?.jsonPrimitive?.content.orEmpty()
-                    if (url.isBlank()) continue
-                    val id = obj["id"]?.jsonPrimitive?.content.orEmpty()
-                    val name = obj["name"]?.jsonPrimitive?.content.orEmpty()
-                    val author = obj["author"]?.jsonPrimitive?.content.orEmpty()
-                    val installedVer = obj["installedVersion"]?.jsonPrimitive?.content.orEmpty()
-                    val latestVer = obj["latestVersion"]?.jsonPrimitive?.content.orEmpty()
-                    val desc = ObtainmondNative.resolveSource(url)
-                    val safeId = id.takeIf { validPkgRegex.matches(it) } ?: desc.packageIdHint
-                    importedApps.add(
-                        TrackedApp(
-                            id = safeId,
-                            name = name.ifBlank { desc.appNameHint },
-                            author = author.ifBlank { desc.owner },
-                            url = desc.canonicalUrl,
-                            sourceType = desc.sourceType,
-                            apiUrl = desc.apiUrl,
-                            installedVersion = ObtainmondNative.safeNormalizeVersion(installedVer),
-                            latestVersion = ObtainmondNative.safeNormalizeVersion(latestVer),
-                            silentAutoUpdate = true
-                        )
-                    )
-                }
+        val decoded = if (trimmed.startsWith("[")) {
+            json.decodeFromString<List<TrackedApp>>(trimmed)
+        } else {
+            val root = json.parseToJsonElement(trimmed).jsonObject
+            root["apps"]?.jsonArray.orEmpty().mapNotNull { entry ->
+                val obj = entry.jsonObject
+                val url = obj["url"]?.jsonPrimitive?.content.orEmpty()
+                if (url.isBlank()) return@mapNotNull null
+                TrackedApp(
+                    id = obj["id"]?.jsonPrimitive?.content.orEmpty(),
+                    name = obj["name"]?.jsonPrimitive?.content.orEmpty(),
+                    author = obj["author"]?.jsonPrimitive?.content.orEmpty(),
+                    url = url
+                )
             }
         }
+        val validPackage = Regex("^[a-zA-Z][a-zA-Z0-9_]*(\\.[a-zA-Z0-9_]+)+$")
+        return decoded.mapNotNull { app ->
+            val source = app.url.trim().toHttpUrlOrNull()?.takeIf {
+                it.isHttps && it.username.isEmpty() && it.password.isEmpty()
+            } ?: return@mapNotNull null
+            val desc = ObtainmondNative.resolveSource(source.toString())
+            val canonical = desc.canonicalUrl.toHttpUrlOrNull()?.takeIf { it.isHttps }
+                ?: return@mapNotNull null
+            val expectedId = app.expectedPackageId.takeIf(validPackage::matches)
+                ?: app.id.takeIf { !it.startsWith("source.tracked.") && validPackage.matches(it) }
+                ?: desc.packageIdHint.takeIf(validPackage::matches)
+                ?: ""
+            val id = expectedId.ifBlank {
+                val digest = java.security.MessageDigest.getInstance("SHA-256")
+                    .digest(canonical.toString().toByteArray(Charsets.UTF_8))
+                    .take(12).joinToString("") { "%02x".format(it) }
+                "source.tracked.p$digest"
+            }
+            portableSource(app).copy(
+                id = id,
+                expectedPackageId = expectedId,
+                url = canonical.toString(),
+                sourceType = desc.sourceType,
+                apiUrl = desc.apiUrl,
+                name = app.name.ifBlank { desc.appNameHint },
+                author = app.author.ifBlank { desc.owner }
+            )
+        }
+    }
+
+    /** Imports source definitions from Obtainmond or Obtainium. */
+    suspend fun importConfigurationJson(rawJson: String): Int = withContext(Dispatchers.IO) {
+        val importedApps = decodeImportedSources(rawJson).toMutableList()
 
         if (importedApps.isNotEmpty()) {
             mutex.withLock {

@@ -352,7 +352,7 @@ class SupplyChainVerifier(
                     rb.header(k, v)
                 }
                 httpClient.newCall(rb.build()).execute().use { resp ->
-                    HttpFetchResponse(resp.code, resp.body.string())
+                    HttpFetchResponse(resp.code, resp.body.readBoundedMetadata())
                 }
             }
         }

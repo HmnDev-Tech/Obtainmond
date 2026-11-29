@@ -3,10 +3,16 @@ package io.obtainmond.data.repo
 import android.content.Context
 import android.util.Base64
 import com.google.crypto.tink.Aead
+import com.google.crypto.tink.CleartextKeysetHandle
 import com.google.crypto.tink.KeyTemplates
+import com.google.crypto.tink.KeysetHandle
+import com.google.crypto.tink.KeysetReader
+import com.google.crypto.tink.KeysetWriter
 import com.google.crypto.tink.RegistryConfiguration
 import com.google.crypto.tink.aead.AeadConfig
-import com.google.crypto.tink.integration.android.AndroidKeysetManager
+import com.google.crypto.tink.integration.android.AndroidKeystoreKmsClient
+import com.google.crypto.tink.integration.android.SharedPrefKeysetReader
+import com.google.crypto.tink.integration.android.SharedPrefKeysetWriter
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -62,12 +68,15 @@ class TinkEncryptedSecretStore(context: Context) : SecretStore {
         synchronized(lock) {
             cachedAead?.let { return it }
             ensureAeadRegistered()
-            val handle = AndroidKeysetManager.Builder()
-                .withSharedPref(appContext, KEYSET_NAME, KEYSET_PREF_NAME)
-                .withKeyTemplate(KeyTemplates.get("AES256_GCM"))
-                .withMasterKeyUri(MASTER_KEY_URI)
-                .build()
-                .keysetHandle
+            val keysetPrefs = appContext.getSharedPreferences(KEYSET_PREF_NAME, Context.MODE_PRIVATE)
+            val exists = keysetPrefs.contains(KEYSET_NAME)
+            val masterKey = AndroidKeystoreKmsClient.getOrGenerateNewAeadKey(MASTER_KEY_URI)
+            val handle = loadProtectedKeyset(
+                reader = { SharedPrefKeysetReader(appContext, KEYSET_NAME, KEYSET_PREF_NAME) },
+                writer = SharedPrefKeysetWriter(appContext, KEYSET_NAME, KEYSET_PREF_NAME),
+                masterKey = masterKey,
+                exists = exists
+            )
             return handle.getPrimitive(RegistryConfiguration.get(), Aead::class.java).also {
                 cachedAead = it
             }
@@ -90,17 +99,17 @@ class TinkEncryptedSecretStore(context: Context) : SecretStore {
     override fun save(secrets: StoredSecrets) = synchronized(lock) {
         val normalized = normalizeSecrets(secrets)
         if (normalized.githubTokens.isEmpty() && normalized.gitlabToken.isEmpty() && normalized.virusTotalApiKey.isEmpty()) {
-            prefs.edit().remove(KEY_PAYLOAD).apply()
+            check(prefs.edit().remove(KEY_PAYLOAD).commit()) { "Unable to clear the stored credentials." }
         } else {
             val plaintext = json.encodeToString(normalized).toByteArray(StandardCharsets.UTF_8)
             val cipher = getOrCreateAead().encrypt(plaintext, AAD)
             val encoded = Base64.encodeToString(cipher, Base64.NO_WRAP)
-            prefs.edit().putString(KEY_PAYLOAD, encoded).apply()
+            check(prefs.edit().putString(KEY_PAYLOAD, encoded).commit()) { "Unable to write the stored credentials." }
         }
     }
 
     override fun clear() = synchronized(lock) {
-        prefs.edit().remove(KEY_PAYLOAD).apply()
+        check(prefs.edit().remove(KEY_PAYLOAD).commit()) { "Unable to clear the stored credentials." }
     }
 
     companion object {
@@ -124,6 +133,28 @@ class TinkEncryptedSecretStore(context: Context) : SecretStore {
                 }
             }
         }
+    }
+}
+
+internal fun loadProtectedKeyset(
+    reader: () -> KeysetReader,
+    writer: KeysetWriter,
+    masterKey: Aead,
+    exists: Boolean
+): KeysetHandle {
+    if (!exists) {
+        return KeysetHandle.generateNew(KeyTemplates.get("AES256_GCM")).also { it.write(writer, masterKey) }
+    }
+
+    try {
+        return KeysetHandle.read(reader(), masterKey)
+    } catch (encryptedReadFailure: Exception) {
+        // Older versions of Tink may have created an unwrapped keyset if Keystore failed.
+        val legacy = runCatching { reader().read() }.getOrNull() ?: throw encryptedReadFailure
+        if (legacy.primaryKeyId == 0 || legacy.keyList.none { it.keyId == legacy.primaryKeyId }) {
+            throw encryptedReadFailure
+        }
+        return CleartextKeysetHandle.read(reader()).also { it.write(writer, masterKey) }
     }
 }
 
