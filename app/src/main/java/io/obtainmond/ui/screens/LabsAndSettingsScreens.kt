@@ -1200,6 +1200,7 @@ private fun SecurityVerificationSubPage(
     bottomPadding: Dp,
     onBack: () -> Unit
 ) {
+    val context = LocalContext.current
     var vtKeyInput by remember { mutableStateOf(AppRepository.getVirusTotalApiKey()) }
     var revealKey by remember { mutableStateOf(false) }
 
