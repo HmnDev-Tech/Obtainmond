@@ -131,7 +131,7 @@ class AppRepositoryLogicTest {
                 else -> HttpFetchResponse(200, """[{"tag_name":"v1.2.3"}]""")
             }
         }
-        assertTrue(body.contains("v1.2.3"))
+        assertTrue(body.body.contains("v1.2.3"))
         assertEquals(listOf("Bearer tok1", "Bearer tok2", "Bearer tok3"), seenAuthHeaders)
 
         val err = runCatching {

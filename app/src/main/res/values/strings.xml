@@ -19,6 +19,9 @@
     <string name="action_restore">Restore</string>
     <string name="app_operation_in_progress">An operation for this app is already in progress.</string>
     <string name="app_changed_during_refresh">The tracked app changed during the release check. Check again.</string>
+    <string name="download_asset_unavailable">The selected APK is no longer available. Check the source again.</string>
+    <string name="download_asset_requires_https">The source must provide a valid HTTPS download link.</string>
+    <string name="package_install_confirmation_unavailable">Android could not open the installation prompt. Retry with Obtainmond open.</string>
     <string name="package_install_failed">Android rejected the installation.</string>
     <string name="package_signature_invalid">The APK signature is invalid.</string>
     <string name="package_id_mismatch">Expected package %1$s, but the APK contains %2$s.</string>

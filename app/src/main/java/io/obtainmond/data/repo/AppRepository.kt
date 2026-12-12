@@ -18,6 +18,7 @@ import io.obtainmond.data.model.ReleaseNotesExpansion
 import io.obtainmond.data.model.TrackedApp
 import io.obtainmond.privilege.PrivilegeManager
 import io.obtainmond.rust.ObtainmondNative
+import io.obtainmond.rust.ParsedReleaseDto
 import io.obtainmond.rust.SourceDescriptorDto
 import io.obtainmond.security.ApkSignatureVerifier
 import io.obtainmond.security.HttpFetchResponse
@@ -32,7 +33,9 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -819,7 +822,7 @@ object AppRepository {
         gitlabToken: String,
         tokenCursor: AtomicInteger = githubTokenCursor,
         httpCaller: (url: String, headers: Map<String, String>) -> HttpFetchResponse
-    ): String {
+    ): HttpFetchResponse {
         val baseHeaders = mutableMapOf(
             "User-Agent" to "Obtainmond/2.5.1 (Android; RustCore)",
             "Accept" to "application/json, text/html, application/xml;q=0.9, */*;q=0.8"
@@ -841,7 +844,7 @@ object AppRepository {
                 val headers = baseHeaders + ("Authorization" to "Bearer $token")
                 val resp = httpCaller(endpoint, headers)
                 if (resp.code in 200..299) {
-                    return resp.body
+                    return resp
                 }
                 lastCode = resp.code
                 if (resp.code != 403 && resp.code != 429) {
@@ -857,7 +860,7 @@ object AppRepository {
         if (resp.code !in 200..299) {
             throw IllegalStateException("HTTP ${resp.code} from $sourceType endpoint")
         }
-        return resp.body
+        return resp
     }
 
     internal suspend fun refreshAppsWithConcurrency(
@@ -930,24 +933,27 @@ object AppRepository {
             val rb = Request.Builder().url(url)
             headers.forEach { (k, v) -> rb.header(k, v) }
             httpClient.newCall(rb.build()).execute().use { resp ->
-                HttpFetchResponse(resp.code, resp.body.readBoundedMetadata())
+                HttpFetchResponse(resp.code, resp.body.readBoundedMetadata(), resp.request.url.toString())
             }
         }
 
-        fun parseEndpoint(url: String) = ObtainmondNative.parseRelease(
-            sourceType = desc.sourceType,
-            payload = if (desc.sourceType == "DIRECT_APK") "" else fetchEndpointWithTokenRotation(
+        fun parseEndpoint(url: String): ParsedReleaseDto {
+            val response = if (desc.sourceType == "DIRECT_APK") null else fetchEndpointWithTokenRotation(
                 endpoint = url,
                 sourceType = desc.sourceType,
                 githubTokens = secrets.githubTokens,
                 gitlabToken = secrets.gitlabToken,
                 tokenCursor = githubTokenCursor,
                 httpCaller = httpCaller
-            ),
-            includePrereleases = app.includePrereleases,
-            fallbackUrl = app.url
-        ).also { parsed ->
-            parsed.error?.let { throw IllegalStateException(it) }
+            )
+            return ObtainmondNative.parseRelease(
+                sourceType = desc.sourceType,
+                payload = response?.body.orEmpty(),
+                includePrereleases = app.includePrereleases,
+                fallbackUrl = if (desc.sourceType == "HTML") response?.finalUrl ?: url else app.url
+            ).also { parsed ->
+                parsed.error?.let { throw IllegalStateException(it) }
+            }
         }
 
         val parsed = try {
@@ -1111,43 +1117,35 @@ object AppRepository {
         allowFirstInstallPrompt: Boolean = !onlyIfNeeded
     ): Boolean = withContext(Dispatchers.IO) {
         val currentApp = _apps.value.firstOrNull { it.id == appId } ?: return@withContext false
-        val rawUrlInput = (overrideApkUrl ?: currentApp.matchedApkUrl).trim()
-        val rawDownloadUrl = if (rawUrlInput.startsWith("rustore-appid://")) {
-            runCatching { resolveRuStoreDownloadUrl(rawUrlInput) }.getOrElse { e ->
-                markAppError(currentApp.id, "NETWORK", e.message ?: "RuStore link error")
-                appendLog(
-                    appId = currentApp.id,
-                    appName = currentApp.name,
-                    action = "RuStore Resolve",
-                    backendUsed = "Obtainmond Engine",
-                    details = e.message ?: "Failed to resolve RuStore download URL",
-                    success = false
-                )
-                    return@withContext false
-            }
-        } else {
-            rawUrlInput
-        }
-        if (!rawDownloadUrl.startsWith("https://", ignoreCase = true)) {
-            return@withContext false
-        }
-
-        if (!tryMarkAppBusy(appId)) return@withContext false
+        if (currentApp.trackOnly || !tryMarkAppBusy(appId)) return@withContext false
         var stagingDir: File? = null
         var downloadedFile: File? = null
+        var packageDownloaded = false
         var keepForInstaller = false
         var newBackup: File? = null
         var backupInUse = false
         val currentSettings = _settings.value
         try {
-            val downloadsDir = File(appContext.cacheDir, "apk_downloads").apply { mkdirs() }
-            val fallbackExt = rawDownloadUrl.substringBefore('?').substringAfterLast('.', "apk")
-                .takeIf { it.lowercase() in setOf("apk", "apks", "xapk", "apkm", "zip") } ?: "apk"
-            val assetName = if (rawUrlInput == currentApp.matchedApkUrl) {
-                currentApp.matchedApkName
+            val rawUrlInput = (overrideApkUrl ?: currentApp.matchedApkUrl).trim()
+            val assetName = resolveSelectedAssetName(currentApp, rawUrlInput)
+                ?: run {
+                    markAppError(appId, "DOWNLOAD", appContext.getString(R.string.download_asset_unavailable))
+                    return@withContext false
+                }
+            val rawDownloadUrl = if (currentApp.sourceType == "RUSTORE" && rawUrlInput.startsWith("rustore-appid://")) {
+                resolveRuStoreDownloadUrl(rawUrlInput)
             } else {
-                currentApp.availableApks.firstOrNull { it.url == rawUrlInput }?.name.orEmpty()
+                rawUrlInput
             }
+            val downloadUrl = rawDownloadUrl.toHttpUrlOrNull()
+                ?.takeIf { it.isHttps && it.username.isEmpty() && it.password.isEmpty() }
+                ?: run {
+                    markAppError(appId, "DOWNLOAD", appContext.getString(R.string.download_asset_requires_https))
+                    return@withContext false
+                }
+            val downloadsDir = File(appContext.cacheDir, "apk_downloads").apply { mkdirs() }
+            val fallbackExt = downloadUrl.encodedPath.substringAfterLast('.', "apk").lowercase()
+                .takeIf { it in setOf("apk", "apks", "xapk", "apkm", "zip") } ?: "apk"
             val safeFileName = assetName.ifBlank { "${currentApp.id}.$fallbackExt" }
                 .replace(Regex("[^a-zA-Z0-9._-]"), "_")
                 .trimStart('.')
@@ -1167,27 +1165,11 @@ object AppRepository {
                 .header("User-Agent", "Obtainmond/2.5.1 (Android; RustCore)")
                 .build()
 
-            httpClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) {
-                    throw IllegalStateException("Package download failed with HTTP ${resp.code}")
-                }
-                val body = resp.body
-                targetPackageFile.outputStream().use { out ->
-                    val limit = 3L * 1024L * 1024L * 1024L
-                    require(body.contentLength() <= limit) { "Package exceeds download size limit." }
-                    val buffer = ByteArray(64 * 1024)
-                    var downloaded = 0L
-                    body.byteStream().use { input ->
-                        while (true) {
-                            val read = input.read(buffer)
-                            if (read < 0) break
-                            downloaded += read
-                            require(downloaded <= limit) { "Package exceeds download size limit." }
-                            out.write(buffer, 0, read)
-                        }
-                    }
-                }
+            val downloadContext = currentCoroutineContext()
+            httpClient.newCall(req).execute().use { response ->
+                writePackageDownload(response, targetPackageFile) { downloadContext.ensureActive() }
             }
+            packageDownloaded = true
 
             val deviceAbis = Build.SUPPORTED_ABIS?.toList().orEmpty()
             val apkFilesToInstall: List<File>
@@ -1431,7 +1413,7 @@ object AppRepository {
                 appName = currentApp.name,
                 action = if (isBackground) "Background Silent Update" else "Silent Install",
                 backendUsed = installOutcome.backendUsed,
-                details = "${currentApp.matchedApkName} (${apkFilesToInstall.size} APK(s), ${primaryIntegrity.summary}) -> $installDetails",
+                details = "${safeFileName} (${apkFilesToInstall.size} APK(s), ${primaryIntegrity.summary}) -> $installDetails",
                 success = succeeded
             )
 
@@ -1443,13 +1425,12 @@ object AppRepository {
                             item.copy(
                                 id = realPackageId,
                                 installedVersion = archiveVersion,
-                                latestVersion = releaseTag,
                                 lastUpdatedEpochMs = System.currentTimeMillis(),
                                 backupApkPath = backupPath,
                                 backupVersion = backupVer,
                                 lastSha256 = primaryIntegrity.sha256Hex,
                                 installedReleaseTag = releaseTag,
-                                installedApkUrl = rawDownloadUrl,
+                                installedApkUrl = rawUrlInput,
                                 installedReleaseVersionCode = archiveVersionCode,
                                 pinnedSigningCertSha256 = firstSigResult.primaryFingerprint.ifBlank { item.pinnedSigningCertSha256 },
                                 lastSupplyChainSummary = scResult.badgeSummary.ifBlank { item.lastSupplyChainSummary },
@@ -1500,7 +1481,9 @@ object AppRepository {
             if (!backupInUse) newBackup?.let { runCatching { it.deleteRecursively() } }
             synchronized(apkCacheLock) {
                 downloadedFile?.let {
-                    if (currentSettings.deleteApkAfterInstall && !keepForInstaller) runCatching { it.delete() }
+                    if (!packageDownloaded || (currentSettings.deleteApkAfterInstall && !keepForInstaller)) {
+                        runCatching { it.delete() }
+                    }
                     activeApkDownloads.remove(it)
                 }
             }

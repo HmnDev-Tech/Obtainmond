@@ -3,6 +3,7 @@ use crate::version::normalize_version;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use url::Url;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SourceDescriptor {
@@ -122,8 +123,11 @@ pub fn resolve_source_descriptor(raw_url: &str) -> SourceDescriptor {
     let lower = trimmed.to_ascii_lowercase();
     let (scheme, host, path) = split_scheme_host(trimmed);
     let path = path.split(['?', '#']).next().unwrap_or(path);
-    let is_direct_pkg = is_android_package_filename(&path.to_ascii_lowercase());
     let host_lower = host.to_ascii_lowercase();
+    let asset_path = direct_package_path(&host_lower, path);
+    if is_android_package_filename(&asset_path.to_ascii_lowercase()) {
+        return file_source_descriptor(original, asset_path, "DIRECT_APK");
+    }
 
     // 1. GitHub
     let github_path = match host_lower.as_str() {
@@ -131,7 +135,7 @@ pub fn resolve_source_descriptor(raw_url: &str) -> SourceDescriptor {
         "api.github.com" => path.strip_prefix("/repos/"),
         _ => None,
     };
-    if let Some(repo_path) = github_path.filter(|_| !is_direct_pkg) {
+    if let Some(repo_path) = github_path {
         let parts: Vec<&str> = repo_path.split('/').filter(|s| !s.is_empty()).collect();
         let owner = parts.first().copied().unwrap_or("unknown").to_string();
         let repo = parts
@@ -163,12 +167,13 @@ pub fn resolve_source_descriptor(raw_url: &str) -> SourceDescriptor {
         || path.contains("/-/releases");
 
     // 2. Codeberg / Forgejo / Gitea
-    if !is_direct_pkg && !is_gitlab && (host_lower == "codeberg.org"
-        || host_lower == "forgejo.org"
-        || host_lower == "gitea.com"
-        || host_lower.starts_with("git.")
-        || host_lower.starts_with("gitea.")
-        || host_lower.starts_with("forgejo."))
+    if !is_gitlab
+        && (host_lower == "codeberg.org"
+            || host_lower == "forgejo.org"
+            || host_lower == "gitea.com"
+            || host_lower.starts_with("git.")
+            || host_lower.starts_with("gitea.")
+            || host_lower.starts_with("forgejo."))
     {
         let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
         let owner = parts.first().copied().unwrap_or("unknown").to_string();
@@ -204,7 +209,7 @@ pub fn resolve_source_descriptor(raw_url: &str) -> SourceDescriptor {
     }
 
     // 3. GitLab, including self-hosted release pages.
-    if !is_direct_pkg && is_gitlab {
+    if is_gitlab {
         let clean_path = path
             .trim_start_matches('/')
             .split("/-/")
@@ -436,27 +441,33 @@ pub fn resolve_source_descriptor(raw_url: &str) -> SourceDescriptor {
     }
 
     // 11. Direct APK/Split Bundle or Generic HTML
-    let clean_path_lower = path.to_ascii_lowercase();
-    let last_seg = clean_path_lower
-        .split('/')
-        .next_back()
-        .unwrap_or("App")
-        .trim_end_matches(".apk")
-        .trim_end_matches(".apks")
-        .trim_end_matches(".xapk")
-        .trim_end_matches(".apkm")
-        .to_string();
+    file_source_descriptor(original, path, "HTML")
+}
+
+fn direct_package_path<'a>(host: &str, path: &'a str) -> &'a str {
+    if host == "sourceforge.net" || host.ends_with(".sourceforge.net") {
+        path.strip_suffix("/download").unwrap_or(path)
+    } else {
+        path
+    }
+}
+
+fn file_source_descriptor(original: &str, path: &str, source_type: &str) -> SourceDescriptor {
+    let file_name = path.rsplit('/').next().unwrap_or("");
+    let display_name = if source_type == "DIRECT_APK" {
+        file_name
+            .rsplit_once('.')
+            .map_or(file_name, |(stem, _)| stem)
+    } else {
+        file_name
+    };
     SourceDescriptor {
-        source_type: if is_direct_pkg {
-            "DIRECT_APK".to_string()
-        } else {
-            "HTML".to_string()
-        },
+        source_type: source_type.to_string(),
         canonical_url: original.to_string(),
         api_url: original.to_string(),
         owner: "Direct".to_string(),
-        repo: last_seg.clone(),
-        app_name_hint: last_seg,
+        repo: display_name.to_string(),
+        app_name_hint: display_name.to_string(),
         package_id_hint: String::new(),
     }
 }
@@ -480,14 +491,9 @@ pub fn parse_release_payload(
         "SOURCEFORGE" => parse_sourceforge_rss(payload),
         "JENKINS" => parse_jenkins_json(payload, fallback_url),
         "DIRECT_APK" => {
-            let file_name = fallback_url
-                .split(['?', '#'])
-                .next()
-                .unwrap_or(fallback_url)
-                .split('/')
-                .next_back()
-                .unwrap_or("app-release.apk")
-                .to_string();
+            let url = Url::parse(fallback_url).map_err(|e| format!("Invalid package URL: {e}"))?;
+            let path = direct_package_path(url.host_str().unwrap_or(""), url.path());
+            let file_name = path.rsplit('/').next().unwrap_or("").to_string();
             let ver = extract_version_from_url(&file_name);
             Ok(ParsedRelease {
                 version: ver.clone(),
@@ -1276,46 +1282,31 @@ fn parse_jenkins_json(payload: &str, fallback_url: &str) -> Result<ParsedRelease
 }
 
 fn parse_html_or_generic(payload: &str, base_url: &str) -> Result<ParsedRelease, String> {
-    let re_apk = Regex::new(r#"(?i)(?:href|src)=["']([^"']+\.(?:apk|apks|xapk|apkm))["']"#)
+    let page_url = Url::parse(base_url).map_err(|e| format!("Invalid release page URL: {e}"))?;
+    let re_link = Regex::new(r#"(?i)\s(?:href|src)\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"'=`<>]+))"#)
         .map_err(|e| e.to_string())?;
     let mut apk_assets = Vec::new();
+    let mut seen = std::collections::HashSet::new();
 
-    let origin = if let Some(idx) = base_url.find("://") {
-        let rest = &base_url[idx + 3..];
-        let host = rest.split('/').next().unwrap_or("");
-        format!("{}://{}", &base_url[..idx], host)
-    } else {
-        String::new()
-    };
-
-    for caps in re_apk.captures_iter(payload) {
-        if let Some(m) = caps.get(1) {
-            let raw_link = m.as_str();
-            let full_url = if raw_link.starts_with("http://") || raw_link.starts_with("https://") {
-                raw_link.to_string()
-            } else if raw_link.starts_with('/') && !origin.is_empty() {
-                format!("{}{}", origin, raw_link)
-            } else {
-                format!("{}/{}", base_url.trim_end_matches('/'), raw_link)
-            };
-            let name = full_url
-                .split('?')
-                .next()
-                .unwrap_or(&full_url)
-                .split('/')
-                .next_back()
-                .unwrap_or("release.apk")
-                .to_string();
-            if !apk_assets
-                .iter()
-                .any(|a: &ApkCandidateInput| a.url == full_url)
-            {
-                apk_assets.push(ApkCandidateInput {
-                    name,
-                    url: full_url,
-                    size: 0,
-                });
-            }
+    for caps in re_link.captures_iter(payload) {
+        let Some(raw_link) = (1..=3).find_map(|i| caps.get(i)) else {
+            continue;
+        };
+        let decoded = html_escape::decode_html_entities(raw_link.as_str());
+        let Ok(mut url) = page_url.join(decoded.trim()) else {
+            continue;
+        };
+        if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+            continue;
+        }
+        let name = url.path().rsplit('/').next().unwrap_or("").to_string();
+        if !is_android_package_filename(&name.to_ascii_lowercase()) {
+            continue;
+        }
+        url.set_fragment(None);
+        let url: String = url.into();
+        if seen.insert(url.clone()) {
+            apk_assets.push(ApkCandidateInput { name, url, size: 0 });
         }
     }
 
@@ -1370,12 +1361,65 @@ mod tests {
     }
 
     #[test]
-    fn detects_github_api_links_and_self_hosted_gitlab_release_pages() {
-        let github = resolve_source_descriptor("https://api.github.com/repos/owner/project/releases");
-        assert_eq!(github.canonical_url, "https://github.com/owner/project");
-        let gitlab = resolve_source_descriptor(
-            "https://git.example.org/group/subgroup/project/-/releases",
+    fn direct_packages_keep_the_exact_url_on_catalog_hosts() {
+        for (url, name) in [
+            (
+                "https://f-droid.org/repo/org.example_42.apk?mirror=signed",
+                "org.example_42.apk",
+            ),
+            (
+                "https://sourceforge.net/projects/app/files/v2/app-v2.apks/download?use_mirror=example",
+                "app-v2.apks",
+            ),
+            (
+                "https://ci.example.org/job/App/42/artifact/app-v2.apk",
+                "app-v2.apk",
+            ),
+        ] {
+            let desc = resolve_source_descriptor(url);
+            assert_eq!(desc.source_type, "DIRECT_APK", "{url}");
+            assert_eq!(desc.canonical_url, url);
+            let release = parse_release_payload("DIRECT_APK", "", false, url).unwrap();
+            assert_eq!(release.apk_assets[0].name, name);
+            assert_eq!(release.apk_assets[0].url, url);
+        }
+    }
+
+    #[test]
+    fn html_resolves_assets_against_the_response_url_and_preserves_encoded_queries() {
+        let html = r#"
+            <a href = '../assets/app-2.3.apk?token=a%2Fb&amp;mirror=1#notes'>APK</a>
+            <a href="../assets/app-2.3.apk?token=a%2Fb&amp;mirror=1">Duplicate</a>
+            <a href=//cdn.example.org/app-2.3.apks>Bundle</a>
+            <a href="http://example.org/app.apk">Insecure</a>
+            <a href="/downloads/source.zip">Source</a>
+        "#;
+        let release = parse_release_payload(
+            "HTML",
+            html,
+            false,
+            "https://downloads.example.org/project/releases/index.html",
+        )
+        .unwrap();
+        assert_eq!(release.version, "2.3");
+        assert_eq!(release.apk_assets.len(), 2);
+        assert_eq!(
+            release.apk_assets[0].url,
+            "https://downloads.example.org/project/assets/app-2.3.apk?token=a%2Fb&mirror=1"
         );
+        assert_eq!(
+            release.apk_assets[1].url,
+            "https://cdn.example.org/app-2.3.apks"
+        );
+    }
+
+    #[test]
+    fn detects_github_api_links_and_self_hosted_gitlab_release_pages() {
+        let github =
+            resolve_source_descriptor("https://api.github.com/repos/owner/project/releases");
+        assert_eq!(github.canonical_url, "https://github.com/owner/project");
+        let gitlab =
+            resolve_source_descriptor("https://git.example.org/group/subgroup/project/-/releases");
         assert_eq!(gitlab.source_type, "GITLAB");
         assert_eq!(
             gitlab.api_url,
@@ -1386,7 +1430,9 @@ mod tests {
     #[test]
     fn gitlab_release_link_falls_back_to_url() {
         let payload = r#"[{"tag_name":"v2","assets":{"links":[{"name":"app.apk","direct_asset_url":null,"url":"https://example.org/app.apk"}]}}]"#;
-        let release = parse_release_payload("GITLAB", payload, false, "https://gitlab.com/owner/project").unwrap();
+        let release =
+            parse_release_payload("GITLAB", payload, false, "https://gitlab.com/owner/project")
+                .unwrap();
         assert_eq!(release.apk_assets[0].url, "https://example.org/app.apk");
     }
 

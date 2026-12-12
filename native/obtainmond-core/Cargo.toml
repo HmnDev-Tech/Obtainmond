@@ -16,3 +16,5 @@ sha2 = "0.10"
 hex = "0.4"
 regex = { version = "1.11", default-features = false, features = ["std", "perf", "unicode-perl", "unicode-case"] }
 zip = { version = "9.6", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+url = "2.5"
+html-escape = "0.2"

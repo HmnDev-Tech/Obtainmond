@@ -15,7 +15,8 @@ import okhttp3.Request
 
 data class HttpFetchResponse(
     val code: Int,
-    val body: String
+    val body: String,
+    val finalUrl: String? = null
 )
 
 data class SupplyChainCheckResult(

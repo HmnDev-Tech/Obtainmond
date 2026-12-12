@@ -132,10 +132,12 @@ fn extract_flavor_tokens(name_lower: &str) -> Vec<&'static str> {
 /// currently installed package's ABI and flavor so Obtainmond can auto-update in
 /// the background without ever nagging the user.
 pub fn select_best_apk(req: &ApkSelectionRequest) -> ApkSelectionResponse {
-    let user_re = if !req.filter_regex.trim().is_empty() {
-        Regex::new(req.filter_regex.trim()).ok()
-    } else {
-        None
+    let user_re = match req.filter_regex.trim() {
+        "" => None,
+        pattern => match Regex::new(pattern) {
+            Ok(regex) => Some(regex),
+            Err(_) => return no_selection("Invalid APK filename filter"),
+        },
     };
 
     let prev_lower = req.previous_apk_name.to_ascii_lowercase();
@@ -148,6 +150,7 @@ pub fn select_best_apk(req: &ApkSelectionRequest) -> ApkSelectionResponse {
         .unwrap_or_else(|| "arm64-v8a".to_string());
 
     let mut scored: Vec<ScoredCandidate> = Vec::new();
+    let mut rejected_abi = false;
 
     for cand in &req.candidates {
         let name_lower = cand.name.to_ascii_lowercase();
@@ -186,6 +189,15 @@ pub fn select_best_apk(req: &ApkSelectionRequest) -> ApkSelectionResponse {
         }
 
         let detected_abi = detect_abi_in_filename(&name_lower);
+        if detected_abi != "universal"
+            && !req
+                .device_abis
+                .iter()
+                .any(|abi| abi.eq_ignore_ascii_case(detected_abi))
+        {
+            rejected_abi = true;
+            continue;
+        }
 
         // 1. Score against currently installed app's primary ABI (highest priority for in-place updates)
         if !installed_abi_norm.is_empty() && detected_abi == installed_abi_norm {
@@ -212,13 +224,9 @@ pub fn select_best_apk(req: &ApkSelectionRequest) -> ApkSelectionResponse {
                 pos + 1,
                 detected_abi
             ));
-        } else if detected_abi == "universal" {
+        } else {
             score += 650;
             reasons.push("universal / multi-arch APK".to_string());
-        } else {
-            // Incompatible foreign ABI (e.g. x86_64 on arm64-only device)
-            score -= 10_000;
-            reasons.push(format!("incompatible foreign ABI ({})", detected_abi));
         }
 
         // 3. Flavor continuity with previously installed APK filename
@@ -260,10 +268,8 @@ pub fn select_best_apk(req: &ApkSelectionRequest) -> ApkSelectionResponse {
             "PRIMARY_ABI_MATCH"
         } else if best.score >= 600 {
             "UNIVERSAL_MATCH"
-        } else if best.score > 0 {
-            "FALLBACK_MATCH"
         } else {
-            "INCOMPATIBLE_ABI"
+            "FALLBACK_MATCH"
         };
 
         ApkSelectionResponse {
@@ -275,16 +281,22 @@ pub fn select_best_apk(req: &ApkSelectionRequest) -> ApkSelectionResponse {
             reason: best.reason,
             ranked_candidates: scored,
         }
+    } else if rejected_abi {
+        no_selection("No APK matches the device's supported architectures")
     } else {
-        ApkSelectionResponse {
-            selected_name: String::new(),
-            selected_url: String::new(),
-            detected_abi: String::new(),
-            score: -1,
-            confidence: "NONE".to_string(),
-            reason: "No valid Android package asset found in release".to_string(),
-            ranked_candidates: Vec::new(),
-        }
+        no_selection("No valid Android package asset matches the release filters")
+    }
+}
+
+fn no_selection(reason: &str) -> ApkSelectionResponse {
+    ApkSelectionResponse {
+        selected_name: String::new(),
+        selected_url: String::new(),
+        detected_abi: String::new(),
+        score: -1,
+        confidence: "NONE".to_string(),
+        reason: reason.to_string(),
+        ranked_candidates: Vec::new(),
     }
 }
 
@@ -322,6 +334,33 @@ mod tests {
         assert_eq!(res.selected_name, "app-arm64-v8a-release.apk");
         assert_eq!(res.detected_abi, "arm64-v8a");
         assert_eq!(res.confidence, "EXACT_INSTALLED_MATCH");
+    }
+
+    #[test]
+    fn never_auto_selects_a_foreign_abi_or_ignores_an_invalid_filter() {
+        let mut req = ApkSelectionRequest {
+            candidates: vec![ApkCandidateInput {
+                name: "app-x86_64-release.apk".to_string(),
+                url: "https://example.com/app-x86_64-release.apk".to_string(),
+                size: 10,
+            }],
+            device_abis: vec!["arm64-v8a".to_string()],
+            installed_abi: "x86_64".to_string(),
+            previous_apk_name: String::new(),
+            filter_regex: String::new(),
+            exclude_debug: true,
+        };
+        let foreign = select_best_apk(&req);
+        assert!(foreign.selected_url.is_empty());
+        assert!(foreign.reason.contains("architectures"));
+
+        req.candidates[0].name = "app-universal-release.apk".to_string();
+        req.filter_regex = "[".to_string();
+        let invalid = select_best_apk(&req);
+        assert!(invalid.selected_url.is_empty());
+        assert_eq!(invalid.reason, "Invalid APK filename filter");
+        req.filter_regex = "universal".to_string();
+        assert!(!select_best_apk(&req).selected_url.is_empty());
     }
 
     #[test]
