@@ -256,20 +256,25 @@ pub fn compare_versions(installed: &str, remote: &str) -> Ordering {
 
     let (nums_a, rem_a) = split_leading_nums(&tok_a);
     let (nums_b, rem_b) = split_leading_nums(&tok_b);
-    if !nums_a.is_empty() && nums_a == nums_b {
+    if !nums_a.is_empty() && !nums_b.is_empty() {
+        let num_order = nums_a.cmp(&nums_b);
+        if num_order != Ordering::Equal {
+            return num_order;
+        }
         let has_pre_a = rem_a.iter().any(|t| matches!(t, Token::PreRelease(_)));
         let has_pre_b = rem_b.iter().any(|t| matches!(t, Token::PreRelease(_)));
-        if !has_pre_a && !has_pre_b {
-            let num_a = max_rem_num(rem_a);
-            let num_b = max_rem_num(rem_b);
-            if num_a == num_b {
-                return Ordering::Equal;
-            }
-            if !rem_a.is_empty() && rem_b.is_empty() {
-                return Ordering::Equal;
-            }
+        if has_pre_a != has_pre_b {
+            return if has_pre_a { Ordering::Less } else { Ordering::Greater };
+        }
+        if !has_pre_a {
+            return max_rem_num(rem_a).cmp(&max_rem_num(rem_b));
         }
     }
+    let (tok_a, tok_b) = if nums_a == nums_b && !nums_a.is_empty() {
+        (rem_a, rem_b)
+    } else {
+        (tok_a.as_slice(), tok_b.as_slice())
+    };
 
     let max_len = tok_a.len().max(tok_b.len());
 
@@ -356,6 +361,14 @@ mod tests {
     fn normalizes_prefixes_and_cosmetic_suffixes() {
         assert_eq!(normalize_version("v2.0.1-release"), "2.0.1");
         assert_eq!(normalize_version("release-1.15.2-arm64-v8a"), "1.15.2");
+    }
+
+    #[test]
+    fn versions_are_symmetric_and_trailing_zeroes_do_not_hide_prereleases() {
+        assert_eq!(compare_versions("2.0", "2.0.0-beta2"), Ordering::Greater);
+        assert_eq!(compare_versions("2.0.0-beta2", "2.0"), Ordering::Less);
+        assert_eq!(compare_versions("1.2-r4", "1.2"), compare_versions("1.2", "1.2-r4").reverse());
+        assert_eq!(compare_versions("1.2.3.4", "1.2.3.5"), Ordering::Less);
     }
 
     #[test]

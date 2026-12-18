@@ -80,6 +80,7 @@ class AutoUpdateWorker(
         }
 
         return try {
+            setForeground(getForegroundInfo())
             AppRepository.refreshAllAndAutoUpdate(
                 autoInstallUpdates = true,
                 isBackgroundWorker = true
@@ -103,10 +104,11 @@ class AutoUpdateWorker(
         private const val PERIODIC_WORK_NAME = "obtainmond_zero_touch_periodic_updater"
         private const val IMMEDIATE_WORK_NAME = "obtainmond_zero_touch_immediate_updater"
 
-        fun schedulePeriodic(context: Context, intervalMinutes: Int = 30, wifiOnly: Boolean = false) {
+        fun schedulePeriodic(context: Context, intervalMinutes: Int = 30, wifiOnly: Boolean = false, chargingOnly: Boolean = false) {
             val coercedMinutes = intervalMinutes.coerceAtLeast(15).toLong()
             val constraints = Constraints.Builder()
                 .setRequiredNetworkType(if (wifiOnly) NetworkType.UNMETERED else NetworkType.CONNECTED)
+                .setRequiresCharging(chargingOnly)
                 .build()
 
             val request = PeriodicWorkRequestBuilder<AutoUpdateWorker>(
@@ -123,9 +125,17 @@ class AutoUpdateWorker(
             )
         }
 
+        fun cancelAutomaticWork(context: Context) {
+            WorkManager.getInstance(context).cancelUniqueWork(PERIODIC_WORK_NAME)
+            WorkManager.getInstance(context).cancelUniqueWork(IMMEDIATE_WORK_NAME)
+        }
+
         fun triggerImmediateBackgroundCheck(context: Context) {
+            val settings = AppRepository.settings.value
+            if (!settings.zeroTouchBackgroundUpdate) return
             val constraints = Constraints.Builder()
-                .setRequiredNetworkType(NetworkType.CONNECTED)
+                .setRequiredNetworkType(if (settings.wifiOnlyBackgroundUpdates) NetworkType.UNMETERED else NetworkType.CONNECTED)
+                .setRequiresCharging(settings.labChargingOnlyUpdates)
                 .build()
 
             val request = OneTimeWorkRequestBuilder<AutoUpdateWorker>()

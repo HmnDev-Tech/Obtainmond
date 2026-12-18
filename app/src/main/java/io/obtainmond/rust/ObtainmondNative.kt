@@ -10,7 +10,8 @@ import kotlinx.serialization.json.Json
 data class ApkCandidateDto(
     val name: String,
     val url: String,
-    val size: Long = 0L
+    val size: Long = 0L,
+    val sha256: String = ""
 )
 
 @Serializable
@@ -239,7 +240,6 @@ object ObtainmondNative {
                 val remNumsA = Regex("""\d+""").findAll(remA).mapNotNull { it.value.toLongOrNull() }.maxOrNull()
                 val remNumsB = Regex("""\d+""").findAll(remB).mapNotNull { it.value.toLongOrNull() }.maxOrNull()
                 if (remNumsA == remNumsB) return true
-                if (remA.isNotEmpty() && remB.isEmpty()) return true
             }
         }
         return false
@@ -306,8 +306,10 @@ object ObtainmondNative {
                 return json.decodeFromString<ApkSelectionResponseDto>(raw)
             }
         }
-        val fallback = candidates.firstOrNull { it.name.lowercase().substringBefore('?').endsWith(".apk") }
-            ?: candidates.firstOrNull { isAndroidPackageOrBundle(it.name) }
+        val eligible = candidates.filter { !excludeDebug || !it.name.contains("debug", ignoreCase = true) }
+            .filter { filterRegex.isBlank() || runCatching { Regex(filterRegex).containsMatchIn(it.name) }.getOrDefault(false) }
+        val fallback = eligible.firstOrNull { it.name.lowercase().substringBefore('?').endsWith(".apk") }
+            ?: eligible.firstOrNull { isAndroidPackageOrBundle(it.name) }
         return if (fallback != null) {
             ApkSelectionResponseDto(
                 selectedName = fallback.name,

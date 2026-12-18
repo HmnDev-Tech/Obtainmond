@@ -290,13 +290,6 @@ fun ObtainedLabsScreen(
                             shape = MaterialShapes.Cookie6Sided,
                             onCheckedChange = { enabled ->
                                 AppRepository.updateSettings { it.copy(zeroTouchBackgroundUpdate = enabled) }
-                                if (enabled) {
-                                    AutoUpdateWorker.schedulePeriodic(
-                                        context,
-                                        settings.backgroundIntervalMinutes,
-                                        settings.wifiOnlyBackgroundUpdates
-                                    )
-                                }
                             }
                         )
                     },
@@ -309,13 +302,6 @@ fun ObtainedLabsScreen(
                             shape = MaterialShapes.Cookie4Sided,
                             onCheckedChange = { enabled ->
                                 AppRepository.updateSettings { it.copy(wifiOnlyBackgroundUpdates = enabled) }
-                                if (settings.zeroTouchBackgroundUpdate) {
-                                    AutoUpdateWorker.schedulePeriodic(
-                                        context,
-                                        settings.backgroundIntervalMinutes,
-                                        enabled
-                                    )
-                                }
                             }
                         )
                     },
@@ -388,11 +374,50 @@ fun ObtainedLabsScreen(
                             unitSuffix = " min",
                             onValueChange = { mins ->
                                 AppRepository.updateSettings { it.copy(backgroundIntervalMinutes = mins) }
-                                AutoUpdateWorker.schedulePeriodic(
-                                    context,
-                                    mins,
-                                    settings.wifiOnlyBackgroundUpdates
-                                )
+                            }
+                        )
+                    }
+                )
+            )
+        }
+
+        item {
+            SettingsGroup(
+                title = stringResource(R.string.lab_update_integrity),
+                items = listOf(
+                    {
+                        SwitchSettingsRow(
+                            icon = Icons.Rounded.Security,
+                            title = stringResource(R.string.lab_require_digest),
+                            subtitle = stringResource(R.string.lab_require_digest_summary),
+                            checked = settings.labRequireReleaseDigest,
+                            shape = MaterialShapes.Gem,
+                            onCheckedChange = { enabled ->
+                                AppRepository.updateSettings { it.copy(labRequireReleaseDigest = enabled) }
+                            }
+                        )
+                    },
+                    {
+                        SwitchSettingsRow(
+                            icon = Icons.Rounded.Refresh,
+                            title = stringResource(R.string.lab_deep_direct),
+                            subtitle = stringResource(R.string.lab_deep_direct_summary),
+                            checked = settings.labDeepDirectChecks,
+                            shape = MaterialShapes.Flower,
+                            onCheckedChange = { enabled ->
+                                AppRepository.updateSettings { it.copy(labDeepDirectChecks = enabled) }
+                            }
+                        )
+                    },
+                    {
+                        SwitchSettingsRow(
+                            icon = Icons.Rounded.BatteryChargingFull,
+                            title = stringResource(R.string.lab_charging_only),
+                            subtitle = stringResource(R.string.lab_charging_only_summary),
+                            checked = settings.labChargingOnlyUpdates,
+                            shape = MaterialShapes.Cookie6Sided,
+                            onCheckedChange = { enabled ->
+                                AppRepository.updateSettings { it.copy(labChargingOnlyUpdates = enabled) }
                             }
                         )
                     }
@@ -577,6 +602,7 @@ fun ObtainedLabsScreen(
                     ) {
                         ExpressiveAppAvatar(
                             packageId = app.id,
+                            revision = (app.installedReleaseVersionCode ?: 0L) xor app.lastUpdatedEpochMs,
                             appName = app.name,
                             hasUpdate = false,
                             isSelected = false,

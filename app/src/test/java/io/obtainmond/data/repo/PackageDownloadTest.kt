@@ -53,6 +53,15 @@ class PackageDownloadTest {
         assertArrayEquals(bytes, destination.readBytes())
     }
 
+    @Test
+    fun digestAndStrongEtagAreValidated() {
+        response(200, "abc".toResponseBody()).use {
+            assertEquals("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", hashPackageResponse(it) { })
+        }
+        assertNull(strongEntityTag("W/\"abc\""))
+        assertEquals("\"abc\"", strongEntityTag("\"abc\""))
+    }
+
     @Test(expected = IOException::class)
     fun rejectsPartialHttpResponseBeforeWriting() {
         response(206, byteArrayOf(1).toResponseBody()).use {

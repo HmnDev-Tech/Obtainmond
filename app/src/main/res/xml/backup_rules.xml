@@ -5,4 +5,8 @@
     <exclude domain="file" path="obtainmond_settings.json" />
     <exclude domain="file" path="obtainmond_settings.json.bak" />
     <exclude domain="file" path="obtainmond_settings.json.new" />
+        <exclude domain="file" path="rollback_vault" />
+        <exclude domain="file" path="event_logs.json" />
+        <exclude domain="file" path="event_logs.json.bak" />
+        <exclude domain="file" path="event_logs.json.new" />
 </full-backup-content>

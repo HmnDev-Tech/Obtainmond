@@ -121,7 +121,6 @@ import androidx.graphics.shapes.RoundedPolygon
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
-import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.absoluteValue
 
 data class ExpressiveNavDestination(
@@ -131,7 +130,6 @@ data class ExpressiveNavDestination(
     val badgeCount: Int = 0
 )
 
-private val appIconCache = ConcurrentHashMap<String, ImageBitmap>()
 
 private fun drawableToBitmap(drawable: Drawable): Bitmap {
     val size = 256
@@ -170,7 +168,6 @@ private fun drawableToBitmap(drawable: Drawable): Bitmap {
 }
 
 private suspend fun loadPackageIcon(context: Context, packageId: String): ImageBitmap? {
-    appIconCache[packageId]?.let { return it }
     return withContext(Dispatchers.IO) {
         runCatching {
             if (packageId == context.packageName) {
@@ -184,7 +181,6 @@ private suspend fun loadPackageIcon(context: Context, packageId: String): ImageB
                     draw(canvas)
                 }
                 val bmp = bitmap.asImageBitmap()
-                appIconCache[packageId] = bmp
                 return@runCatching bmp
             }
             val pm = context.packageManager
@@ -210,19 +206,17 @@ private suspend fun loadPackageIcon(context: Context, packageId: String): ImageB
                 }
             }.getOrNull() ?: pm.getApplicationIcon(packageId)
             val bmp = drawableToBitmap(drawable).asImageBitmap()
-            appIconCache[packageId] = bmp
             bmp
         }.getOrNull()
     }
 }
 
 @Composable
-fun rememberAppIconBitmap(packageId: String): ImageBitmap? {
+fun rememberAppIconBitmap(packageId: String, revision: Long = 0L): ImageBitmap? {
     val context = LocalContext.current
-    val cached = appIconCache[packageId]
-    val state = produceState<ImageBitmap?>(initialValue = cached, key1 = packageId) {
-        if (value == null && packageId.isNotBlank()) {
-            value = loadPackageIcon(context, packageId)
+    val state = androidx.compose.runtime.key(packageId, revision) {
+        produceState<ImageBitmap?>(initialValue = null, key1 = packageId) {
+            if (packageId.isNotBlank()) value = loadPackageIcon(context, packageId)
         }
     }
     return state.value
@@ -276,7 +270,7 @@ fun ObtainmondExpressiveTheme(
         baseDensity.density * userScaleFactor
     }
     val effectiveFontScale = if (autoScaleUi) {
-        (0.95f * userScaleFactor).coerceIn(0.82f, 1.10f)
+        baseDensity.fontScale * (0.95f * userScaleFactor).coerceIn(0.82f, 1.10f)
     } else {
         baseDensity.fontScale
     }
@@ -350,9 +344,10 @@ fun ExpressiveAppAvatar(
     isFrozen: Boolean,
     isBusy: Boolean,
     size: Dp = 52.dp,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    revision: Long = 0L
 ) {
-    val iconBitmap = rememberAppIconBitmap(packageId)
+    val iconBitmap = rememberAppIconBitmap(packageId, revision)
 
     val avatarScale by animateFloatAsState(
         targetValue = if (isSelected) 0.92f else 1f,

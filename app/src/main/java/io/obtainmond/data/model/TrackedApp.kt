@@ -89,7 +89,9 @@ data class TrackedApp(
     val errorCategory: String = "",
     val lastSupplyChainSummary: String = "",
     val installedReleaseVersionCode: Long? = null,
-    val expectedPackageId: String = ""
+    val expectedPackageId: String = "",
+    val latestArtifactIdentity: String = "",
+    val installedArtifactIdentity: String = ""
 ) {
     val needsAttention: Boolean
         get() = errorCategory.isNotBlank() || lastError.isNotBlank()
@@ -97,26 +99,19 @@ data class TrackedApp(
     val hasUpdate: Boolean
         get() {
             if (trackOnly || latestVersion.isBlank() || installedVersion.isBlank()) return false
-            if (!allowDowngrade) {
-                if (skippedVersion.isNotBlank() &&
-                    io.obtainmond.rust.ObtainmondNative.areVersionsEquivalent(skippedVersion, latestVersion)
-                ) {
-                    return false
-                }
-                if (installedReleaseTag.isNotBlank() &&
-                    io.obtainmond.rust.ObtainmondNative.areVersionsEquivalent(installedReleaseTag, latestVersion)
-                ) {
-                    return false
-                }
-                if (installedApkUrl.isNotBlank() &&
-                    matchedApkUrl.isNotBlank() &&
-                    installedApkUrl == matchedApkUrl
-                ) {
-                    return false
-                }
-                if (io.obtainmond.rust.ObtainmondNative.areVersionsEquivalent(installedVersion, latestVersion)) {
-                    return false
-                }
+            if (skippedVersion.isNotBlank() &&
+                io.obtainmond.rust.ObtainmondNative.areVersionsEquivalent(skippedVersion, latestVersion)
+            ) return false
+            if (latestArtifactIdentity.isNotBlank()) {
+                if (latestArtifactIdentity == installedArtifactIdentity) return false
+                // Direct links and store version-code identities can change without a version-name change.
+                if (sourceType == "DIRECT_APK" || sourceType == "RUSTORE") return true
+            }
+            if (!allowDowngrade &&
+                io.obtainmond.rust.ObtainmondNative.areVersionsEquivalent(installedVersion, latestVersion)
+            ) {
+                return latestArtifactIdentity.isNotBlank() && installedArtifactIdentity.isNotBlank() &&
+                    latestArtifactIdentity != installedArtifactIdentity
             }
             return io.obtainmond.rust.ObtainmondNative.safeIsUpdateAvailable(
                 installedVersion,
@@ -152,6 +147,9 @@ data class ObtainmondSettings(
     val labRustAbiAndSignatureGuard: Boolean = true,
     val labImmortalStandbyBucketActive: Boolean = true,
     val labGitHubMirrorAcceleration: Boolean = false,
+    val labDeepDirectChecks: Boolean = false,
+    val labRequireReleaseDigest: Boolean = false,
+    val labChargingOnlyUpdates: Boolean = false,
     val githubMirrorUrl: String = "",
     // Supply-Chain Verification Policies
     val reproducibleBuildsPolicy: VerificationPolicy = VerificationPolicy.AUDIT,

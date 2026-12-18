@@ -77,7 +77,7 @@ class SupplyChainVerifierTest {
             if (url.contains("rbtlog")) {
                 HttpFetchResponse(
                     code = 200,
-                    body = """{"hashes": {"$sampleSha": "1.0.0"}}"""
+                    body = """{"tags":{"v1":[{"upstream_signed_apk_sha256":"$sampleSha","reproducible":true}]}}"""
                 )
             } else {
                 HttpFetchResponse(404, "")
@@ -106,6 +106,20 @@ class SupplyChainVerifierTest {
         )
         assertTrue(bad.shouldBlock)
         assertEquals("FAILED", bad.checks.single().status)
+    }
+
+    @Test
+    fun splitVerificationBlocksWhenAnyComponentFails() {
+        val app = TrackedApp(id = "org.sample.app", name = "Sample", url = "https://example.com/app.apk")
+        val other = "0".repeat(64)
+        val verifier = SupplyChainVerifier { url, _ ->
+            val malicious = if (url.endsWith(other)) 1 else 0
+            HttpFetchResponse(200, """{"data":{"attributes":{"last_analysis_stats":{"malicious":$malicious,"suspicious":0,"harmless":20}}}}""")
+        }
+        val result = verifier.verifyComponents(app, app.id, listOf(sampleSha, other),
+            ObtainmondSettings(virusTotalPolicy = VerificationPolicy.AUDIT), virusTotalApiKey = "test")
+        assertTrue(result.shouldBlock)
+        assertFalse(result.passed)
     }
 
     @Test

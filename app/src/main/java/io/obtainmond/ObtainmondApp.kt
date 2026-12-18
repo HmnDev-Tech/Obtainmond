@@ -18,7 +18,6 @@ class ObtainmondApp : Application() {
         AppRepository.init(this)
 
         val settings = AppRepository.settings.value
-        AutoUpdateWorker.schedulePeriodic(this, settings.backgroundIntervalMinutes)
 
         appScope.launch {
             if (settings.autoWhitelistBatteryDoze) {

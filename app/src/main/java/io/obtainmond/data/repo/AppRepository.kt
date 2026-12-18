@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.BatteryManager
 import android.util.AtomicFile
 import androidx.core.app.NotificationCompat
 import androidx.core.content.pm.PackageInfoCompat
@@ -50,6 +51,7 @@ import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -170,8 +172,11 @@ object AppRepository {
             AutoUpdateWorker.schedulePeriodic(
                 appContext,
                 initialSettings.backgroundIntervalMinutes,
-                initialSettings.wifiOnlyBackgroundUpdates
+                initialSettings.wifiOnlyBackgroundUpdates,
+                initialSettings.labChargingOnlyUpdates
             )
+        } else {
+            AutoUpdateWorker.cancelAutomaticWork(appContext)
         }
         scope.launch {
             syncInstalledPackagesState()
@@ -189,14 +194,29 @@ object AppRepository {
 
     private fun appsFile(): File = File(appContext.filesDir, "tracked_apps.json")
     private fun appsInitializedMarker(): File = File(appContext.filesDir, "apps/.initialized")
-    private fun settingsFile(): File = File(appContext.filesDir, "obtainmond_settings.json")
+    private fun settingsFile(): File = File(appContext.filesDir, "obtainmond_settings_v2.json")
     private fun logsFile(): File = File(appContext.filesDir, "event_logs.json")
 
     private fun loadAllFromDisk() {
         runCatching {
+            val legacyFile = File(appContext.filesDir, "obtainmond_settings.json")
             val rawSettings = runCatching { AtomicFile(settingsFile()).readFully().decodeToString() }.getOrNull()
+                ?: runCatching { AtomicFile(legacyFile).readFully().decodeToString() }.getOrNull()
+            if (rawSettings == null && (appsInitializedMarker().exists() || appsFile().exists())) {
+                _settings.value = ObtainmondSettings(zeroTouchBackgroundUpdate = false,
+                    autoWhitelistBatteryDoze = false, autoGrantRuntimePermissions = false,
+                    privilegeMode = PrivilegeBackendMode.SYSTEM)
+                writeSettings(_settings.value)
+            }
             if (rawSettings != null) {
-                val decoded = json.decodeFromString<ObtainmondSettings>(rawSettings)
+                val decoded = try {
+                    json.decodeFromString<ObtainmondSettings>(rawSettings)
+                } catch (error: Exception) {
+                    _settings.value = ObtainmondSettings(zeroTouchBackgroundUpdate = false,
+                        autoWhitelistBatteryDoze = false, autoGrantRuntimePermissions = false,
+                        privilegeMode = PrivilegeBackendMode.SYSTEM)
+                    throw error
+                }
                 _settings.value = decoded
                 val legacyObj = runCatching { json.parseToJsonElement(rawSettings).jsonObject }.getOrNull()
                 val legacyPat = legacyObj?.get("githubPersonalAccessToken")?.jsonPrimitive?.content?.trim().orEmpty()
@@ -207,9 +227,10 @@ object AppRepository {
                     )
                     secretStore.save(merged)
                     writeSettings(decoded)
-                } else if (legacyObj?.containsKey("githubPersonalAccessToken") == true) {
+                } else if (legacyFile.exists() || legacyObj?.containsKey("githubPersonalAccessToken") == true) {
                     writeSettings(decoded)
                 }
+                if (settingsFile().exists()) AtomicFile(legacyFile).delete()
             }
         }
         refreshSecretStatus()
@@ -257,7 +278,7 @@ object AppRepository {
         runCatching {
             val lf = logsFile()
             if (lf.exists()) {
-                val loadedLogs = json.decodeFromString<List<AppEventLog>>(lf.readText())
+                val loadedLogs = json.decodeFromString<List<AppEventLog>>(AtomicFile(lf).readFully().decodeToString())
                 val sanitizedLogs = loadedLogs
                     .filterNot {
                         it.appId == appContext.packageName &&
@@ -334,13 +355,18 @@ object AppRepository {
         rawDownloadUrl: String,
         settings: ObtainmondSettings,
         pinnedSigningCertSha256: String,
-        isSplitBundle: Boolean
+        isSplitBundle: Boolean,
+        expectedDigest: String = ""
     ): Pair<String, Boolean> {
         val mirrorBase = settings.githubMirrorUrl.trim()
-        val isHttpsMirror = mirrorBase.startsWith("https://", ignoreCase = true)
+        val isHttpsMirror = mirrorBase.toHttpUrlOrNull()?.let {
+            it.isHttps && it.username.isEmpty() && it.password.isEmpty() &&
+                it.query == null && it.fragment == null
+        } == true
         if (settings.labGitHubMirrorAcceleration &&
             isHttpsMirror &&
             pinnedSigningCertSha256.isNotBlank() &&
+            expectedDigest.matches(Regex("[a-fA-F0-9]{64}")) &&
             !isSplitBundle &&
             rawDownloadUrl.startsWith("https://github.com/")
         ) {
@@ -367,11 +393,23 @@ object AppRepository {
     }
 
     fun updateSettings(transform: (ObtainmondSettings) -> ObtainmondSettings) {
-        val next = _settings.updateAndGet(transform)
+        val previous = _settings.getAndUpdate(transform)
         scope.launch {
             persistSettings()
-            if (next.autoWhitelistBatteryDoze) {
-                PrivilegeManager.enforceZeroBatteryRestriction(appContext, next)
+            val current = _settings.value
+            if (previous.zeroTouchBackgroundUpdate != current.zeroTouchBackgroundUpdate ||
+                previous.backgroundIntervalMinutes != current.backgroundIntervalMinutes ||
+                previous.wifiOnlyBackgroundUpdates != current.wifiOnlyBackgroundUpdates ||
+                previous.labChargingOnlyUpdates != current.labChargingOnlyUpdates) {
+                if (current.zeroTouchBackgroundUpdate) {
+                    AutoUpdateWorker.schedulePeriodic(appContext, current.backgroundIntervalMinutes,
+                        current.wifiOnlyBackgroundUpdates, current.labChargingOnlyUpdates)
+                } else {
+                    AutoUpdateWorker.cancelAutomaticWork(appContext)
+                }
+            }
+            if (current.autoWhitelistBatteryDoze && !previous.autoWhitelistBatteryDoze) {
+                PrivilegeManager.enforceZeroBatteryRestriction(appContext, current)
             }
         }
     }
@@ -426,28 +464,32 @@ object AppRepository {
             details = details,
             success = success
         )
-        val updated = synchronized(logLock) {
-            val next = (listOf(entry) + _logs.value).take(150)
-            _logs.value = next
-            next
+        synchronized(logLock) {
+            _logs.value = (listOf(entry) + _logs.value).take(150)
         }
-        scope.launch {
-            runCatching {
-                synchronized(logLock) {
-                    logsFile().writeText(json.encodeToString(updated))
-                }
-            }
-        }
+        persistLogsAsync()
     }
 
     fun clearLogs() {
         synchronized(logLock) {
             _logs.value = emptyList()
         }
+        persistLogsAsync()
+    }
+
+    private fun persistLogsAsync() {
         scope.launch {
             runCatching {
                 synchronized(logLock) {
-                    logsFile().delete()
+                    val file = AtomicFile(logsFile())
+                    val output = file.startWrite()
+                    try {
+                        output.write(json.encodeToString(_logs.value).encodeToByteArray())
+                        file.finishWrite(output)
+                    } catch (error: Exception) {
+                        file.failWrite(output)
+                        throw error
+                    }
                 }
             }
         }
@@ -506,11 +548,17 @@ object AppRepository {
             installedReleaseTag = updatedTag,
             installedApkUrl = if (clearReleaseAssignment) "" else app.installedApkUrl,
             installedReleaseVersionCode = if (clearReleaseAssignment) null else verifiedVersionCode,
+            installedArtifactIdentity = if (clearReleaseAssignment) "" else app.installedArtifactIdentity,
             lastUpdatedEpochMs = if (clearReleaseAssignment) 0L else app.lastUpdatedEpochMs,
             lastSha256 = if (clearReleaseAssignment) "" else app.lastSha256,
             pinnedSigningCertSha256 = app.pinnedSigningCertSha256.ifBlank { installedCertSha256 },
-            errorCategory = if (pinError != null) "SIGNATURE_MISMATCH" else app.errorCategory,
-            lastError = pinError ?: app.lastError
+            errorCategory = if (pinError != null) "SIGNATURE_MISMATCH" else if (
+                app.errorCategory == "SIGNATURE_MISMATCH" && installedCertSha256.isNotBlank() &&
+                app.lastError.startsWith("Installed app certificate")
+            ) "" else app.errorCategory,
+            lastError = pinError ?: if (app.errorCategory == "SIGNATURE_MISMATCH" &&
+                installedCertSha256.isNotBlank() && app.lastError.startsWith("Installed app certificate")
+            ) "" else app.lastError
         )
     }
 
@@ -561,6 +609,7 @@ object AppRepository {
                         installedReleaseTag = "",
                         installedApkUrl = "",
                         installedReleaseVersionCode = null,
+                        installedArtifactIdentity = "",
                         lastUpdatedEpochMs = 0L,
                         lastSha256 = ""
                     )
@@ -622,7 +671,9 @@ object AppRepository {
         runCatching {
             val source = rawUrl.trim().let { if ("://" in it) it else "https://$it" }
             val sourceUrl = Request.Builder().url(source).build().url
-            require(sourceUrl.isHttps) { "App sources must use HTTPS." }
+            require(sourceUrl.isHttps && sourceUrl.username.isEmpty() && sourceUrl.password.isEmpty()) {
+                "App sources must use HTTPS without embedded credentials."
+            }
             val desc = ObtainmondNative.resolveSource(sourceUrl.toString())
             val expectedPackageId = customPackageId.trim().ifEmpty {
                 if (desc.sourceType in setOf("FDROID", "FDROID_REPO", "IZZYONDROID", "APTOIDE", "RUSTORE")) {
@@ -889,6 +940,7 @@ object AppRepository {
 
     internal fun resolveEffectiveApiEndpoint(storedApiUrl: String, desc: SourceDescriptorDto): String {
         val trimmed = storedApiUrl.trim()
+        if (desc.sourceType == "FDROID_REPO" && desc.apiUrl.endsWith("/index-v2.json")) return desc.apiUrl
         if (trimmed.isBlank()) return desc.apiUrl
         val lower = trimmed.lowercase()
         val isLegacyGitHub = desc.sourceType == "GITHUB" &&
@@ -937,6 +989,14 @@ object AppRepository {
             }
         }
 
+        fun select(parsed: ParsedReleaseDto) = ObtainmondNative.selectBestApkForDevice(
+            candidates = parsed.apkAssets,
+            installedAbi = app.installedAbi,
+            previousApkName = app.matchedApkName,
+            filterRegex = app.apkFilterRegex,
+            excludeDebug = currentSettings.excludeDebugApks
+        )
+
         fun parseEndpoint(url: String): ParsedReleaseDto {
             val response = if (desc.sourceType == "DIRECT_APK") null else fetchEndpointWithTokenRotation(
                 endpoint = url,
@@ -946,14 +1006,25 @@ object AppRepository {
                 tokenCursor = githubTokenCursor,
                 httpCaller = httpCaller
             )
-            return ObtainmondNative.parseRelease(
+            fun parse(payload: String) = ObtainmondNative.parseRelease(
                 sourceType = desc.sourceType,
-                payload = response?.body.orEmpty(),
+                payload = payload,
                 includePrereleases = app.includePrereleases,
                 fallbackUrl = if (desc.sourceType == "HTML") response?.finalUrl ?: url else app.url
-            ).also { parsed ->
-                parsed.error?.let { throw IllegalStateException(it) }
+            )
+            val body = response?.body.orEmpty()
+            val first = parse(body)
+            first.error?.let { throw IllegalStateException(it) }
+            if (select(first).selectedUrl.isNotBlank()) return first
+            if (desc.sourceType in setOf("GITHUB", "CODEBERG", "FORGEJO", "GITEA", "GITLAB")) {
+                val releases = runCatching { json.parseToJsonElement(body) as? JsonArray }.getOrNull()
+                for (release in releases.orEmpty()) {
+                    // GitLab's parser expects an array; other release parsers also accept arrays.
+                    val candidate = parse(JsonArray(listOf(release)).toString())
+                    if (candidate.error == null && select(candidate).selectedUrl.isNotBlank()) return candidate
+                }
             }
+            return first
         }
 
         val parsed = try {
@@ -974,25 +1045,19 @@ object AppRepository {
         }
 
         val normalizedRemote = ObtainmondNative.safeNormalizeVersion(
-            parsed.version.ifBlank { parsed.rawTag },
+            if (app.versionExtractionRegex.isNotBlank()) parsed.rawTag.ifBlank { parsed.version }
+                else parsed.version.ifBlank { parsed.rawTag },
             app.versionExtractionRegex
         )
 
-        val selection = ObtainmondNative.selectBestApkForDevice(
-            candidates = parsed.apkAssets,
-            installedAbi = app.installedAbi,
-            previousApkName = app.matchedApkName,
-            filterRegex = app.apkFilterRegex,
-            excludeDebug = currentSettings.excludeDebugApks
-        )
-
-        val matchedTag = if (
-            app.installedVersion.isNotBlank() &&
-            ObtainmondNative.areVersionsEquivalent(app.installedVersion, normalizedRemote)
-        ) {
-            normalizedRemote
-        } else {
-            app.installedReleaseTag
+        val selection = select(parsed)
+        val chosenAsset = parsed.apkAssets.firstOrNull { it.url == selection.selectedUrl }
+        val artifactIdentity = when {
+            selection.selectedUrl.isBlank() -> ""
+            desc.sourceType == "DIRECT_APK" -> resolveDirectArtifactIdentity(selection.selectedUrl, currentSettings.labDeepDirectChecks)
+            desc.sourceType == "RUSTORE" -> "rustore:${selection.selectedName}"
+            chosenAsset?.sha256?.isNotBlank() == true -> "sha256:${chosenAsset.sha256}"
+            else -> ""
         }
 
         val keepPinError = app.errorCategory == "SIGNATURE_MISMATCH"
@@ -1007,11 +1072,29 @@ object AppRepository {
             availableApks = parsed.apkAssets,
             changelog = parsed.changelog,
             lastCheckedEpochMs = System.currentTimeMillis(),
-            installedReleaseTag = matchedTag,
+            latestArtifactIdentity = artifactIdentity,
             errorCategory = if (keepPinError) app.errorCategory else "",
             lastError = if (keepPinError) app.lastError else ""
         )
         applyFolderRules(updated, currentSettings.folderRules)
+    }
+
+    private suspend fun resolveDirectArtifactIdentity(url: String, forceDigest: Boolean): String {
+        val requestUrl = url.toHttpUrlOrNull()?.takeIf { it.isHttps && it.username.isEmpty() && it.password.isEmpty() }
+            ?: error("Direct package sources must use HTTPS.")
+        val directContext = currentCoroutineContext()
+        if (!forceDigest) {
+            val etag = runCatching {
+                httpClient.newCall(Request.Builder().url(requestUrl).head().build()).execute().use { response ->
+                    if (response.isSuccessful) strongEntityTag(response.header("ETag")) else null
+                }
+            }.getOrNull()
+            if (etag != null) return "etag:$etag"
+        }
+        directContext.ensureActive()
+        return httpClient.newCall(Request.Builder().url(requestUrl).build()).execute().use { response ->
+            "sha256:${hashPackageResponse(response) { directContext.ensureActive() }}"
+        }
     }
 
     /**
@@ -1023,8 +1106,11 @@ object AppRepository {
         autoInstallUpdates: Boolean = true,
         isBackgroundWorker: Boolean = false
     ): Int = withContext(Dispatchers.IO) {
-        if (isBackgroundWorker && _settings.value.wifiOnlyBackgroundUpdates &&
-            !AutoUpdateWorker.isUnmeteredNetworkAvailable(appContext)
+        if (isBackgroundWorker && (
+                (_settings.value.wifiOnlyBackgroundUpdates &&
+                    !AutoUpdateWorker.isUnmeteredNetworkAvailable(appContext)) ||
+                (_settings.value.labChargingOnlyUpdates && !isCharging())
+            )
         ) return@withContext 0
         syncInstalledPackagesState()
 
@@ -1060,21 +1146,35 @@ object AppRepository {
         }
 
         var installedCount = 0
-        if (autoInstallUpdates) {
+        if (autoInstallUpdates && _settings.value.zeroTouchBackgroundUpdate) {
             val candidates = _apps.value.filter { app ->
                 app.hasUpdate &&
                     !app.trackOnly &&
                     !app.needsAttention &&
                     app.matchedApkUrl.isNotBlank() &&
-                    app.silentAutoUpdate && !app.onDemandOnly
+                    app.silentAutoUpdate && !app.onDemandOnly && !app.isFrozen
             }
             for (app in candidates) {
-                val ok = downloadAndInstallAppSilently(app.id, isBackground = isBackgroundWorker, onlyIfNeeded = true)
+                val ok = downloadAndInstallAppSilently(app.id, isBackground = isBackgroundWorker, onlyIfNeeded = true, automatic = true)
                 if (ok) installedCount++
             }
         }
         installedCount
     }
+
+    private fun isCharging(): Boolean =
+        (appContext.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager)?.isCharging == true
+
+    internal fun installPolicyUnchanged(before: ObtainmondSettings, after: ObtainmondSettings): Boolean =
+        before.privilegeMode == after.privilegeMode &&
+            before.externalInstallerPackage == after.externalInstallerPackage &&
+            before.autoGrantRuntimePermissions == after.autoGrantRuntimePermissions &&
+            before.installerSpoofPreset == after.installerSpoofPreset &&
+            before.labRustAbiAndSignatureGuard == after.labRustAbiAndSignatureGuard &&
+            before.labRequireReleaseDigest == after.labRequireReleaseDigest &&
+            before.reproducibleBuildsPolicy == after.reproducibleBuildsPolicy &&
+            before.githubAttestationPolicy == after.githubAttestationPolicy &&
+            before.virusTotalPolicy == after.virusTotalPolicy
 
     private fun resolveRuStoreDownloadUrl(rawUri: String): String {
         val afterScheme = rawUri.removePrefix("rustore-appid://").trim()
@@ -1114,10 +1214,16 @@ object AppRepository {
         overrideApkUrl: String? = null,
         isBackground: Boolean = false,
         onlyIfNeeded: Boolean = false,
-        allowFirstInstallPrompt: Boolean = !onlyIfNeeded
+        allowFirstInstallPrompt: Boolean = !onlyIfNeeded,
+        automatic: Boolean = false
     ): Boolean = withContext(Dispatchers.IO) {
         val currentApp = _apps.value.firstOrNull { it.id == appId } ?: return@withContext false
-        if (currentApp.trackOnly || !tryMarkAppBusy(appId)) return@withContext false
+        if (currentApp.trackOnly || (automatic && (!_settings.value.zeroTouchBackgroundUpdate ||
+                !currentApp.silentAutoUpdate || currentApp.onDemandOnly || currentApp.isFrozen ||
+                (_settings.value.labChargingOnlyUpdates && !isCharging()) ||
+                (isBackground && _settings.value.wifiOnlyBackgroundUpdates &&
+                    !AutoUpdateWorker.isUnmeteredNetworkAvailable(appContext)))) ||
+            !tryMarkAppBusy(appId)) return@withContext false
         var stagingDir: File? = null
         var downloadedFile: File? = null
         var packageDownloaded = false
@@ -1151,8 +1257,16 @@ object AppRepository {
                 .trimStart('.')
                 .ifBlank { "obtainmond_download.$fallbackExt" }
             val isSplitBundle = SplitBundleExtractor.isSplitBundleFile(File(safeFileName))
+            val expectedDigest = currentApp.availableApks.firstOrNull { it.url == rawUrlInput }
+                ?.sha256.orEmpty().lowercase()
+            if (currentSettings.labRequireReleaseDigest &&
+                expectedDigest.isBlank()
+            ) {
+                markAppError(appId, "VERIFICATION", "No trusted release SHA-256 digest available.")
+                return@withContext false
+            }
             val (effectiveUrl, usedMirror) = resolveEffectiveDownloadUrl(
-                rawDownloadUrl, currentSettings, currentApp.pinnedSigningCertSha256, isSplitBundle
+                rawDownloadUrl, currentSettings, currentApp.pinnedSigningCertSha256, isSplitBundle, expectedDigest
             )
             val targetPackageFile = synchronized(apkCacheLock) {
                 File.createTempFile("download_", "_${safeFileName.takeLast(180)}", downloadsDir)
@@ -1166,8 +1280,27 @@ object AppRepository {
                 .build()
 
             val downloadContext = currentCoroutineContext()
-            httpClient.newCall(req).execute().use { response ->
+            var responseTag: String? = null
+            val downloadedDigest = httpClient.newCall(req).execute().use { response ->
+                responseTag = strongEntityTag(response.header("ETag"))
                 writePackageDownload(response, targetPackageFile) { downloadContext.ensureActive() }
+            }
+            if (expectedDigest.isNotBlank() && !downloadedDigest.equals(expectedDigest, ignoreCase = true)) {
+                markAppError(appId, "INTEGRITY_FAILED", "Downloaded package differs from release SHA-256.")
+                return@withContext false
+            }
+            val actualArtifactIdentity = when {
+                currentApp.sourceType == "DIRECT_APK" && currentApp.latestArtifactIdentity.startsWith("etag:") ->
+                    responseTag?.let { "etag:$it" } ?: "sha256:$downloadedDigest"
+                currentApp.sourceType == "RUSTORE" -> "rustore:$assetName"
+                else -> "sha256:$downloadedDigest"
+            }
+            if (currentApp.sourceType == "DIRECT_APK" &&
+                currentApp.latestArtifactIdentity.isNotBlank() &&
+                currentApp.latestArtifactIdentity != actualArtifactIdentity
+            ) {
+                markAppError(appId, "INTEGRITY_FAILED", "Direct package changed after checking; refresh again.")
+                return@withContext false
             }
             packageDownloaded = true
 
@@ -1192,6 +1325,7 @@ object AppRepository {
             val enforceStrictGuard = currentSettings.labRustAbiAndSignatureGuard || usedMirror
             val primaryIntegrity = ObtainmondNative.inspectApk(apkFilesToInstall.first().absolutePath)
             val splitCertSets = mutableListOf<Set<String>>()
+            val componentHashes = mutableListOf<String>()
             val firstSigResult = ApkSignatureVerifier.verifyApkFile(apkFilesToInstall.first())
 
             for ((idx, apkFile) in apkFilesToInstall.withIndex()) {
@@ -1226,6 +1360,10 @@ object AppRepository {
                     }
                 }
 
+                require(integrity.sha256Hex.matches(Regex("[a-fA-F0-9]{64}"))) {
+                    "Unable to compute APK SHA-256"
+                }
+                componentHashes.add(integrity.sha256Hex)
                 val sigResult = if (idx == 0) firstSigResult else ApkSignatureVerifier.verifyApkFile(apkFile)
                 if (!sigResult.isVerified || sigResult.signerCertSha256s.isEmpty()) {
                     val reason = sigResult.error ?: appContext.getString(R.string.package_signature_invalid)
@@ -1279,7 +1417,9 @@ object AppRepository {
                 return@withContext false
             }
             val installedCerts = ApkSignatureVerifier.getInstalledPackageCertSha256s(appContext, realPackageId)
-            val requiresFirstInstallConfirmation = installedCerts.isEmpty()
+            val requiresFirstInstallConfirmation = installedCerts.isEmpty() ||
+                (currentApp.id.startsWith("source.tracked.") && currentApp.expectedPackageId.isBlank())
+
             if (requiresFirstInstallConfirmation && (!allowFirstInstallPrompt || isBackground)) {
                 return@withContext false
             }
@@ -1308,6 +1448,13 @@ object AppRepository {
             }
 
             val archiveVersionCode = archiveInfo?.let { PackageInfoCompat.getLongVersionCode(it) }
+            if (currentApp.sourceType == "RUSTORE") {
+                val expectedCode = assetName.removeSuffix(".apk").substringAfterLast('_').toLongOrNull()
+                if (expectedCode == null || expectedCode != archiveVersionCode) {
+                    markAppError(appId, "INTEGRITY_FAILED", "RuStore APK version code differs from the selected release.")
+                    return@withContext false
+                }
+            }
             val installedInfo = if (onlyIfNeeded && archiveInfo != null) {
                 getInstalledPackageInfo(realPackageId)
             } else {
@@ -1318,7 +1465,9 @@ object AppRepository {
                     PackageInfoCompat.getLongVersionCode(installedInfo),
                     archiveInfo?.versionName,
                     archiveVersionCode
-                )
+                ) && !requiresFirstInstallConfirmation &&
+                    currentApp.installedArtifactIdentity.isNotBlank() &&
+                    currentApp.installedArtifactIdentity == actualArtifactIdentity
             ) {
                 mutex.withLock {
                     val next = _apps.value.map { item ->
@@ -1328,8 +1477,8 @@ object AppRepository {
                                 installedVersion = ObtainmondNative.safeNormalizeVersion(
                                     installedInfo.versionName.orEmpty(), item.versionExtractionRegex
                                 ),
-                                installedReleaseTag = item.latestVersion,
-                                installedApkUrl = item.matchedApkUrl,
+                                installedReleaseTag = item.installedReleaseTag,
+                                installedApkUrl = rawUrlInput,
                                 installedReleaseVersionCode = archiveVersionCode,
                                 pinnedSigningCertSha256 = item.pinnedSigningCertSha256
                                     .ifBlank { firstSigResult.primaryFingerprint }
@@ -1345,10 +1494,10 @@ object AppRepository {
             }
 
             val secrets = if (::secretStore.isInitialized) secretStore.load() else StoredSecrets()
-            val scResult = SupplyChainVerifier.withOkHttp(httpClient).verify(
+            val scResult = SupplyChainVerifier.withOkHttp(httpClient).verifyComponents(
                 app = currentApp,
                 packageId = realPackageId,
-                apkSha256Hex = primaryIntegrity.sha256Hex,
+                apkSha256Hexes = componentHashes,
                 settings = currentSettings,
                 githubToken = secrets.primaryGitHubToken(),
                 virusTotalApiKey = secrets.virusTotalApiKey
@@ -1374,6 +1523,21 @@ object AppRepository {
                 ?.takeIf { it.isNotBlank() }
                 ?: currentApp.latestVersion
 
+            val reportedArchiveVersion = ObtainmondNative.safeNormalizeVersion(archiveInfo?.versionName.orEmpty(), currentApp.versionExtractionRegex)
+            val releaseBound = expectedDigest.isNotBlank() ||
+                (rawUrlInput == currentApp.matchedApkUrl &&
+                    ObtainmondNative.areVersionsEquivalent(reportedArchiveVersion, currentApp.latestVersion))
+            if (automatic && currentApp.sourceType !in setOf("DIRECT_APK", "RUSTORE") && !releaseBound) {
+                markAppError(appId, "INTEGRITY_FAILED", "APK version does not match the selected release.")
+                return@withContext false
+            }
+            val installedNow = getInstalledPackageInfo(realPackageId)
+            if (!currentApp.allowDowngrade && installedNow != null && archiveVersionCode != null &&
+                archiveVersionCode < PackageInfoCompat.getLongVersionCode(installedNow)) {
+                markAppError(appId, "INSTALL_FAILED", "Downloaded APK is older than the installed version.")
+                return@withContext false
+            }
+
             var backupPath = currentApp.backupApkPath
             var backupVer = currentApp.backupVersion
             if (currentSettings.labInstantRollbackBackup && currentApp.installedVersion.isNotBlank()) {
@@ -1385,6 +1549,26 @@ object AppRepository {
                 }
             }
 
+            downloadContext.ensureActive()
+            val stillAllowed = mutex.withLock {
+                val live = _apps.value.firstOrNull { it.id == appId }
+                val liveSettings = _settings.value
+                live != null && live.url == currentApp.url && !live.trackOnly &&
+                    live.allowDowngrade == currentApp.allowDowngrade &&
+                    live.pinnedSigningCertSha256 == currentApp.pinnedSigningCertSha256 &&
+                    live.expectedPackageId == currentApp.expectedPackageId &&
+                    resolveSelectedAssetName(live, rawUrlInput) == assetName &&
+                    live.latestArtifactIdentity == currentApp.latestArtifactIdentity &&
+                    live.availableApks.firstOrNull { it.url == rawUrlInput } ==
+                        currentApp.availableApks.firstOrNull { it.url == rawUrlInput } &&
+                    installPolicyUnchanged(currentSettings, liveSettings) &&
+                    (!automatic || (liveSettings.zeroTouchBackgroundUpdate && live.silentAutoUpdate &&
+                        !live.onDemandOnly && !live.isFrozen && live.hasUpdate &&
+                        (!liveSettings.labChargingOnlyUpdates || isCharging()) &&
+                        (!isBackground || !liveSettings.wifiOnlyBackgroundUpdates ||
+                            AutoUpdateWorker.isUnmeteredNetworkAvailable(appContext))))
+            }
+            if (!stillAllowed) return@withContext false
             val installOutcome = PrivilegeManager.installApksSilentlyOrFallback(
                 context = appContext,
                 apkFiles = apkFilesToInstall,
@@ -1396,6 +1580,19 @@ object AppRepository {
 
             if (installOutcome.installPending) {
                 keepForInstaller = true
+                if (newBackup != null) {
+                    mutex.withLock {
+                        val next = _apps.value.map { item ->
+                            if (item.id == appId && item.url == currentApp.url) item.copy(
+                                backupApkPath = backupPath, backupVersion = backupVer
+                            ) else item
+                        }
+                        if (next.any { it.backupApkPath == backupPath } && saveAppsToDisk(next)) {
+                            _apps.value = next
+                            backupInUse = true
+                        }
+                    }
+                }
                 return@withContext false
             }
             val reportedSuccess = installOutcome.isInstallSuccess
@@ -1418,7 +1615,7 @@ object AppRepository {
             )
 
             if (succeeded) {
-                val releaseTag = currentApp.latestVersion.ifBlank { archiveVersion }
+                val releaseTag = if (releaseBound && rawUrlInput == currentApp.matchedApkUrl) currentApp.latestVersion else archiveVersion
                 val storedBackup = mutex.withLock {
                     _apps.value = _apps.value.map { item ->
                         if (item.id == appId && item.url == currentApp.url) {
@@ -1432,6 +1629,7 @@ object AppRepository {
                                 installedReleaseTag = releaseTag,
                                 installedApkUrl = rawUrlInput,
                                 installedReleaseVersionCode = archiveVersionCode,
+                                installedArtifactIdentity = actualArtifactIdentity,
                                 pinnedSigningCertSha256 = firstSigResult.primaryFingerprint.ifBlank { item.pinnedSigningCertSha256 },
                                 lastSupplyChainSummary = scResult.badgeSummary.ifBlank { item.lastSupplyChainSummary },
                                 skippedVersion = "",

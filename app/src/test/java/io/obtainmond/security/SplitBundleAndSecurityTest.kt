@@ -188,13 +188,15 @@ class SplitBundleAndSecurityTest {
             labGitHubMirrorAcceleration = true,
             githubMirrorUrl = "https://mirror.example.org/"
         )
+        val digest = "a".repeat(64)
+        assertEquals(rawUrl to false, AppRepository.resolveEffectiveDownloadUrl(rawUrl, validMirror, pin, false))
         assertEquals(
             "https://mirror.example.org/$rawUrl" to true,
-            AppRepository.resolveEffectiveDownloadUrl(rawUrl, validMirror, pin, false)
+            AppRepository.resolveEffectiveDownloadUrl(rawUrl, validMirror, pin, false, digest)
         )
-        assertEquals(rawUrl to false, AppRepository.resolveEffectiveDownloadUrl(rawUrl, validMirror, "", false))
+        assertEquals(rawUrl to false, AppRepository.resolveEffectiveDownloadUrl(rawUrl, validMirror, "", false, digest))
         val bundleUrl = rawUrl.removeSuffix(".apk") + ".apks"
-        assertEquals(bundleUrl to false, AppRepository.resolveEffectiveDownloadUrl(bundleUrl, validMirror, pin, true))
+        assertEquals(bundleUrl to false, AppRepository.resolveEffectiveDownloadUrl(bundleUrl, validMirror, pin, true, digest))
     }
 
     @Test

@@ -301,12 +301,12 @@ pub fn resolve_source_descriptor(raw_url: &str) -> SourceDescriptor {
         } else {
             pkg.split('.').next_back().unwrap_or(&pkg).to_string()
         };
-        let index_url =
-            if repo_base.ends_with("/index-v1.json") || repo_base.ends_with("/index-v2.json") {
-                repo_base.clone()
-            } else {
-                format!("{}/index-v1.json", repo_base.trim_end_matches('/'))
-            };
+        let explicit_index = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+        let index_url = if explicit_index.ends_with("/index-v2.json") {
+            format!("{}/index-v2.json", repo_base.trim_end_matches('/'))
+        } else {
+            format!("{}/index-v1.json", repo_base.trim_end_matches('/'))
+        };
         return SourceDescriptor {
             source_type: "FDROID_REPO".to_string(),
             canonical_url: trimmed.to_string(),
@@ -507,6 +507,7 @@ pub fn parse_release_payload(
                     name: file_name,
                     url: fallback_url.to_string(),
                     size: 0,
+                    sha256: String::new(),
                 }],
             })
         }
@@ -556,7 +557,11 @@ fn parse_github_or_gitea_releases(
                     .to_string();
                 let size = asset.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
                 if is_android_package_filename(&name.to_ascii_lowercase()) && !url.is_empty() {
-                    apk_assets.push(ApkCandidateInput { name, url, size });
+                    let sha256 = asset.get("digest").and_then(Value::as_str)
+                        .and_then(|digest| digest.strip_prefix("sha256:"))
+                        .filter(|digest| digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()))
+                        .unwrap_or("").to_ascii_lowercase();
+                    apk_assets.push(ApkCandidateInput { name, url, size, sha256 });
                 }
             }
         }
@@ -662,6 +667,7 @@ fn parse_gitlab_releases(
                         name: effective_name,
                         url,
                         size: 0,
+                        sha256: String::new(),
                     });
                 }
             }
@@ -678,7 +684,7 @@ fn parse_gitlab_releases(
                     if let Some(m) = caps.get(1) {
                         let url = m.as_str().to_string();
                         let name = url.split('/').next_back().unwrap_or("app.apk").to_string();
-                        apk_assets.push(ApkCandidateInput { name, url, size: 0 });
+                        apk_assets.push(ApkCandidateInput { name, url, size: 0, sha256: String::new() });
                     }
                 }
             }
@@ -769,6 +775,7 @@ fn parse_fdroid_package(payload: &str, repo_base: &str) -> Result<ParsedRelease,
             name: apk_name,
             url: apk_url,
             size: 0,
+            sha256: String::new(),
         }],
     })
 }
@@ -795,13 +802,13 @@ fn parse_third_party_fdroid_repo(
 
     let target_pkg = if !pkg_hint.is_empty() && packages_map.contains_key(&pkg_hint) {
         pkg_hint
-    } else if packages_map.len() == 1 {
-        packages_map.keys().next().cloned().unwrap_or_default()
     } else if !pkg_hint.is_empty() {
         return Err(format!(
             "Package '{}' not found in F-Droid repository index",
             pkg_hint
         ));
+    } else if packages_map.len() == 1 {
+        packages_map.keys().next().cloned().unwrap_or_default()
     } else {
         return Err(
             "Multiple packages in F-Droid repository index; specify package ID via ?pkg=<id> or /packages/<id>"
@@ -847,15 +854,18 @@ fn parse_third_party_fdroid_repo(
                 name: apk_name,
                 url: apk_url,
                 size,
+                sha256: best.get("hash").and_then(Value::as_str)
+                    .filter(|hash| hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit()))
+                    .unwrap_or_default().to_ascii_lowercase(),
             }],
         });
     }
 
     // index-v2.json: packages[pkg].versions is a map of sha256 -> { manifest, file }
     if let Some(versions_obj) = entry.get("versions").and_then(|v| v.as_object()) {
-        let best = versions_obj
-            .values()
-            .max_by_key(|v| {
+        let (hash, best) = versions_obj
+            .iter()
+            .max_by_key(|(_, v)| {
                 json_i64_or_string_i64(v.get("manifest").and_then(|m| m.get("versionCode")))
                     .unwrap_or(0)
             })
@@ -899,6 +909,9 @@ fn parse_third_party_fdroid_repo(
                 name: apk_name,
                 url: apk_url,
                 size,
+                sha256: if hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit()) {
+                    hash.to_ascii_lowercase()
+                } else { String::new() },
             }],
         });
     }
@@ -941,6 +954,7 @@ fn parse_izzyondroid(payload: &str, fallback_url: &str) -> Result<ParsedRelease,
                     name,
                     url: full_url,
                     size: 0,
+                    sha256: String::new(),
                 });
             }
         }
@@ -1067,6 +1081,7 @@ fn parse_aptoide(payload: &str, fallback_url: &str) -> Result<ParsedRelease, Str
             name,
             url: path,
             size,
+            sha256: String::new(),
         }],
     })
 }
@@ -1118,6 +1133,7 @@ fn parse_rustore(payload: &str) -> Result<ParsedRelease, String> {
             name: format!("{}_{}.apk", pkg_name, ver_code),
             url: format!("rustore-appid://{}/{}", app_id, pkg_name),
             size,
+            sha256: String::new(),
         }],
     })
 }
@@ -1186,6 +1202,7 @@ fn parse_sourceforge_rss(payload: &str) -> Result<ParsedRelease, String> {
                 name: file_name,
                 url,
                 size,
+                sha256: String::new(),
             });
         }
         if apk_assets.len() >= 12 {
@@ -1197,7 +1214,7 @@ fn parse_sourceforge_rss(payload: &str) -> Result<ParsedRelease, String> {
         return Err("No Android package entries found in SourceForge RSS feed".to_string());
     }
 
-    let ver = extract_version_from_url(&apk_assets[0].name);
+    let ver = latest_asset_version(&mut apk_assets);
     Ok(ParsedRelease {
         version: ver.clone(),
         raw_tag: ver.clone(),
@@ -1246,6 +1263,7 @@ fn parse_jenkins_json(payload: &str, fallback_url: &str) -> Result<ParsedRelease
                     name: file_name,
                     url,
                     size: 0,
+                    sha256: String::new(),
                 });
             }
         }
@@ -1306,7 +1324,7 @@ fn parse_html_or_generic(payload: &str, base_url: &str) -> Result<ParsedRelease,
         url.set_fragment(None);
         let url: String = url.into();
         if seen.insert(url.clone()) {
-            apk_assets.push(ApkCandidateInput { name, url, size: 0 });
+            apk_assets.push(ApkCandidateInput { name, url, size: 0, sha256: String::new() });
         }
     }
 
@@ -1314,8 +1332,7 @@ fn parse_html_or_generic(payload: &str, base_url: &str) -> Result<ParsedRelease,
         return Err("No Android package download links found on page".to_string());
     }
 
-    let first_name = &apk_assets[0].name;
-    let ver = extract_version_from_url(first_name);
+    let ver = latest_asset_version(&mut apk_assets);
 
     Ok(ParsedRelease {
         version: ver.clone(),
@@ -1328,6 +1345,15 @@ fn parse_html_or_generic(payload: &str, base_url: &str) -> Result<ParsedRelease,
     })
 }
 
+fn latest_asset_version(assets: &mut Vec<ApkCandidateInput>) -> String {
+    let version_for = |name: &str| extract_version_from_url(name);
+    let newest = assets.iter().map(|a| version_for(&a.name))
+        .max_by(|a, b| crate::version::compare_versions(a, b))
+        .unwrap_or_default();
+    assets.retain(|a| crate::version::compare_versions(&version_for(&a.name), &newest).is_eq());
+    newest
+}
+
 fn extract_version_from_url(input: &str) -> String {
     let stripped = input
         .trim_end_matches(".apk.zip")
@@ -1336,7 +1362,7 @@ fn extract_version_from_url(input: &str) -> String {
         .trim_end_matches(".apkm")
         .trim_end_matches(".apk")
         .trim_end_matches(".zip");
-    if let Ok(re) = Regex::new(r"v?(\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z._-]+)?)") {
+    if let Ok(re) = Regex::new(r"(?i)v?(\d+(?:\.\d+)+(?:-(?:alpha|beta|rc|pre|preview|dev|nightly|canary)[0-9A-Za-z._-]*)?)") {
         if let Some(caps) = re.captures(stripped) {
             if let Some(m) = caps.get(1) {
                 return normalize_version(m.as_str());

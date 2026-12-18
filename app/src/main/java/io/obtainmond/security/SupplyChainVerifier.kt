@@ -101,6 +101,38 @@ class SupplyChainVerifier(
         )
     }
 
+    fun verifyComponents(
+        app: TrackedApp,
+        packageId: String,
+        apkSha256Hexes: List<String>,
+        settings: ObtainmondSettings,
+        githubToken: String = "",
+        virusTotalApiKey: String = ""
+    ): SupplyChainAggregateResult {
+        require(apkSha256Hexes.isNotEmpty() && apkSha256Hexes.all { it.matches(Regex("[a-fA-F0-9]{64}")) })
+        val results = apkSha256Hexes.distinct().map { digest ->
+            verify(app, packageId, digest, settings, githubToken, virusTotalApiKey)
+        }
+        val checks = results.flatMap { it.checks }
+        return SupplyChainAggregateResult(
+            passed = results.all { it.passed },
+            shouldBlock = results.any { it.shouldBlock },
+            badgeSummary = checks.groupBy { it.checkName }.entries.joinToString(" • ") { (name, perComponent) ->
+                val status = when {
+                    perComponent.any { it.status == "FAILED" } -> "FAILED"
+                    perComponent.any { it.status == "WARNING" } -> "WARNING"
+                    perComponent.all { it.status == "VERIFIED" } -> "VERIFIED"
+                    else -> "SKIPPED"
+                }
+                "$name: $status"
+            },
+            detailedReport = results.mapIndexed { index, result ->
+                if (result.checks.isEmpty()) "" else "APK ${index + 1}: ${result.detailedReport}"
+            }.filter { it.isNotBlank() }.joinToString("\n"),
+            checks = checks
+        )
+    }
+
     private fun checkFdroidReproducibleBuilds(
         packageId: String,
         apkSha256Hex: String,
@@ -182,31 +214,26 @@ class SupplyChainVerifier(
         }
 
         val root = runCatching { json.parseToJsonElement(resp.body).jsonObject }.getOrNull()
-        val hashesObj = root?.get("hashes")?.jsonObject
-        val inHashes = hashesObj?.keys?.any { it.equals(apkSha256Hex, ignoreCase = true) } == true
-        var tagReproducible: Boolean? = null
-        val tagsObj = root?.get("tags")?.jsonObject
-        if (tagsObj != null) {
-            for ((_, arrEl) in tagsObj) {
-                val arr = runCatching { arrEl.jsonArray }.getOrNull() ?: continue
-                for (itemEl in arr) {
-                    val obj = runCatching { itemEl.jsonObject }.getOrNull() ?: continue
-                    val sha = obj["upstream_signed_apk_sha256"]?.jsonPrimitive?.content.orEmpty()
-                    if (sha.equals(apkSha256Hex, ignoreCase = true)) {
-                        tagReproducible = obj["reproducible"]?.jsonPrimitive?.booleanOrNull
-                        break
-                    }
+        // An index of hashes can also contain failed attempts. Only an explicit positive result
+        // for this exact digest counts; conflicting records fail closed.
+        val results = mutableListOf<Boolean>()
+        val tagsObj = runCatching { root?.get("tags")?.jsonObject }.getOrNull()
+        tagsObj?.values?.forEach { records ->
+            runCatching { records.jsonArray }.getOrNull()?.forEach itemLoop@ { item ->
+                val obj = runCatching { item.jsonObject }.getOrNull() ?: return@itemLoop
+                val sha = (obj["upstream_signed_apk_sha256"] as? JsonPrimitive)?.content.orEmpty()
+                if (sha.equals(apkSha256Hex, ignoreCase = true)) {
+                    (obj["reproducible"] as? JsonPrimitive)?.booleanOrNull?.let(results::add)
                 }
             }
         }
-
         return when {
-            tagReproducible == true || inHashes -> SupplyChainCheckResult(
+            results.isNotEmpty() && results.all { it } -> SupplyChainCheckResult(
                 checkName = "IzzyOnDroid RB",
                 status = "VERIFIED",
                 summary = "Reproducible build confirmed in IzzyOnDroid rbtlog"
             )
-            tagReproducible == false -> SupplyChainCheckResult(
+            results.any { !it } -> SupplyChainCheckResult(
                 checkName = "IzzyOnDroid RB",
                 status = "FAILED",
                 summary = "IzzyOnDroid rbtlog marked hash as NOT reproducible",

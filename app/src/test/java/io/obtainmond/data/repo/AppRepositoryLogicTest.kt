@@ -48,7 +48,7 @@ class AppRepositoryLogicTest {
             verified, verified.id, "3.0.2", "arm64-v8a", false, "pin", installedVersionCode = 302
         )
         assertEquals(download, current.installedApkUrl)
-        assertFalse(current.hasUpdate)
+        assertTrue(current.hasUpdate)
 
         val replaced = AppRepository.applyMatchedPackageState(
             verified, verified.id, "3.0.2", "arm64-v8a", false, "pin", installedVersionCode = 301
@@ -56,6 +56,16 @@ class AppRepositoryLogicTest {
         assertEquals("", replaced.installedApkUrl)
         assertTrue(replaced.hasUpdate)
 
+    }
+
+    @Test
+    fun stableDirectLinksDetectArtifactChangesAndHonorSkip() {
+        val app = TrackedApp(id = "org.example.app", name = "Example", url = "https://example.com/app.apk",
+            sourceType = "DIRECT_APK", installedVersion = "1.0", latestVersion = "1.0",
+            installedArtifactIdentity = "sha256:old", latestArtifactIdentity = "sha256:new")
+        assertTrue(app.hasUpdate)
+        assertFalse(app.copy(installedArtifactIdentity = "sha256:new").hasUpdate)
+        assertFalse(app.copy(skippedVersion = "1.0", allowDowngrade = true).hasUpdate)
     }
 
     @Test

@@ -20,6 +20,7 @@ import io.obtainmond.ui.ObtainmondRootApp
 class MainActivity : ComponentActivity() {
 
     private var sharedUrlState by mutableStateOf<String?>(null)
+    private var sharedUrlEventId by mutableStateOf(0L)
 
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -32,15 +33,17 @@ class MainActivity : ComponentActivity() {
         PrivilegeManager.init(this)
         AppRepository.init(this)
         requestNotificationPermissionIfNeeded()
-        handleIncomingIntent(intent)
+        if (savedInstanceState == null) handleIncomingIntent(intent)
 
         setContent {
-            ObtainmondRootApp(sharedUrlFromIntent = sharedUrlState)
+            ObtainmondRootApp(sharedUrlFromIntent = sharedUrlState, sharedUrlEventId = sharedUrlEventId,
+                onSharedUrlConsumed = { sharedUrlState = null })
         }
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        setIntent(intent)
         handleIncomingIntent(intent)
     }
 
@@ -55,6 +58,7 @@ class MainActivity : ComponentActivity() {
             if (!sharedText.isNullOrBlank()) {
                 val urlMatch = Regex("""https?://[^\s]+""").find(sharedText)?.value ?: sharedText
                 sharedUrlState = urlMatch
+                sharedUrlEventId = System.nanoTime()
             }
         }
     }

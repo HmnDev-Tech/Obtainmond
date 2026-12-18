@@ -89,7 +89,7 @@ import kotlin.math.absoluteValue
 
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
-fun ObtainmondRootApp(sharedUrlFromIntent: String? = null) {
+fun ObtainmondRootApp(sharedUrlFromIntent: String? = null, sharedUrlEventId: Long = 0L, onSharedUrlConsumed: () -> Unit = {}) {
     val context = LocalContext.current
     val settings by AppRepository.settings.collectAsState()
     val apps by AppRepository.apps.collectAsState()
@@ -100,6 +100,8 @@ fun ObtainmondRootApp(sharedUrlFromIntent: String? = null) {
     var openedAppId by rememberSaveable { mutableStateOf<String?>(null) }
     var selectedAppIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var isRefreshingAll by remember { mutableStateOf(false) }
+    var sharedDraftUrl by rememberSaveable { mutableStateOf("") }
+    var sharedDraftId by rememberSaveable { mutableStateOf(0L) }
 
     val updateBadgeCount = apps.count { it.hasUpdate }
     val destinations = listOf(
@@ -131,10 +133,14 @@ fun ObtainmondRootApp(sharedUrlFromIntent: String? = null) {
         pageCount = { destinations.size }
     )
 
-    LaunchedEffect(sharedUrlFromIntent) {
+    LaunchedEffect(sharedUrlFromIntent, sharedUrlEventId) {
         if (!sharedUrlFromIntent.isNullOrBlank()) {
+            sharedDraftUrl = sharedUrlFromIntent
+            sharedDraftId = sharedUrlEventId
             openedAppId = null
-            pagerState.animateScrollToPage(1)
+            selectedAppIds = emptySet()
+            pagerState.scrollToPage(1)
+            onSharedUrlConsumed()
         }
     }
 
@@ -156,18 +162,21 @@ fun ObtainmondRootApp(sharedUrlFromIntent: String? = null) {
 
     fun triggerSyncAll() {
         if (isRefreshingAll) return
+        isRefreshingAll = true
         scope.launch {
-            isRefreshingAll = true
-            val count = AppRepository.refreshAllAndAutoUpdate(
-                autoInstallUpdates = settings.zeroTouchBackgroundUpdate,
-                isBackgroundWorker = false
-            )
-            isRefreshingAll = false
-            Toast.makeText(
-                context,
-                if (count > 0) "Silently updated $count app(s)" else "All tracked apps checked",
-                Toast.LENGTH_SHORT
-            ).show()
+            try {
+                AppRepository.refreshAllAndAutoUpdate(
+                    autoInstallUpdates = false,
+                    isBackgroundWorker = false
+                )
+                Toast.makeText(context, R.string.refresh_complete, Toast.LENGTH_SHORT).show()
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Toast.makeText(context, R.string.refresh_failed, Toast.LENGTH_SHORT).show()
+            } finally {
+                isRefreshingAll = false
+            }
         }
     }
 
@@ -458,10 +467,12 @@ fun ObtainmondRootApp(sharedUrlFromIntent: String? = null) {
                                             }
                                         }
                                         1 -> AddAppScreen(
-                                            initialSharedUrl = sharedUrlFromIntent.orEmpty(),
+                                            initialSharedUrl = sharedDraftUrl,
+                                            initialSharedUrlEventId = sharedDraftId,
                                             settings = settings,
                                             bottomPadding = innerPadding.calculateBottomPadding(),
                                             onAdded = {
+                                                sharedDraftUrl = ""
                                                 scope.launch {
                                                     pagerState.animateScrollToPage(
                                                         page = 0,

@@ -87,7 +87,10 @@ object PrivilegeManager {
 
     internal fun onPackageInstallerResult(intent: Intent) {
         val sessionId = intent.getIntExtra(PackageInstaller.EXTRA_SESSION_ID, -1)
-        installResults[sessionId]?.complete(intent)
+        val pending = installResults[sessionId]
+        if (pending == null || !pending.complete(intent)) {
+            scope.launch { io.obtainmond.data.repo.AppRepository.syncInstalledPackagesState() }
+        }
     }
 
     private val _status = MutableStateFlow(PrivilegeStatus())
@@ -294,65 +297,27 @@ object PrivilegeManager {
                 return@withContext fastOutcome
             }
 
-            // Fallback to SheveryRemoteProcess if server is older than execFast transaction
-            val procOutcome = runCatching {
-                val proc = SheveryPrivilege.newProcess(arrayOf("sh", "-c", command), null, null)
-                val out = proc.inputStream.bufferedReader().use { it.readText() }
-                val err = proc.errorStream.bufferedReader().use { it.readText() }
-                val code = proc.waitFor()
-                proc.destroy()
-                ShellExecOutcome(
-                    exitCode = code,
-                    stdout = out.trim(),
-                    stderr = err.trim(),
-                    backendUsed = "Shevery RemoteProcess"
-                )
-            }.getOrNull()
-
-            if (procOutcome != null) {
-                return@withContext procOutcome
-            }
+            ensureActive()
+            // Do not retry commands that ran but returned a failure or timed out.
+            return@withContext runInstallCommand(
+                InstallShell("Shevery RemoteProcess") { cmd ->
+                    SheveryPrivilege.newProcess(arrayOf("sh", "-c", cmd), null, null)
+                }, "sh -c " + shellQuote(command), "Shevery shell timed out", timeoutMs = timeoutMs
+            )
         }
 
-        // 2. Secondary Path: Shizuku Compatibility API
         if (tryShizuku && current.shizukuBinderAlive && current.shizukuGranted) {
-            val shizukuOutcome = runCatching {
-                val proc = startShizukuProcess(command)
-                val out = proc.inputStream.bufferedReader().use { it.readText() }
-                val err = proc.errorStream.bufferedReader().use { it.readText() }
-                val code = proc.waitFor()
-                proc.destroy()
-                ShellExecOutcome(
-                    exitCode = code,
-                    stdout = out.trim(),
-                    stderr = err.trim(),
-                    backendUsed = "Shizuku Binder"
-                )
-            }.getOrNull()
-
-            if (shizukuOutcome != null) {
-                return@withContext shizukuOutcome
-            }
+            return@withContext runInstallCommand(
+                InstallShell("Shizuku Binder", ::startShizukuProcess),
+                "sh -c " + shellQuote(command), "Shizuku shell timed out", timeoutMs = timeoutMs
+            )
         }
 
-        // 3. Tertiary Path: Root su shell
         if (tryRoot) {
-            val rootOutcome = runCatching {
-                val proc = ProcessBuilder("su", "-c", command).start()
-                val out = proc.inputStream.bufferedReader().use { it.readText() }
-                val err = proc.errorStream.bufferedReader().use { it.readText() }
-                val code = proc.waitFor()
-                ShellExecOutcome(
-                    exitCode = code,
-                    stdout = out.trim(),
-                    stderr = err.trim(),
-                    backendUsed = "Root (su)"
-                )
-            }.getOrNull()
-
-            if (rootOutcome != null && rootOutcome.exitCode == 0) {
-                return@withContext rootOutcome
-            }
+            return@withContext runInstallCommand(
+                InstallShell("Root (su)") { cmd -> ProcessBuilder("su", "-c", cmd).start() },
+                "sh -c " + shellQuote(command), "Root shell timed out", timeoutMs = timeoutMs
+            )
         }
 
         ShellExecOutcome(
@@ -668,6 +633,7 @@ object PrivilegeManager {
                         process.set(proc)
                         ensureActive()
                         val transferred = if (apk == null) {
+                            proc.outputStream.close()
                             true
                         } else {
                             val expectedBytes = apk.length()

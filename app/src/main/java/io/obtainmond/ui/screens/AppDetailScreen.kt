@@ -140,7 +140,7 @@ fun AppDetailScreen(
         mutableStateOf(settings.releaseNotesExpansion.initiallyExpanded(settings.lastReleaseNotesExpanded))
     }
 
-    val launchIntent = remember(app.id) {
+    val launchIntent = remember(app.id, app.installedVersion, app.lastUpdatedEpochMs) {
         runCatching { context.packageManager.getLaunchIntentForPackage(app.id) }.getOrNull()
     }
     val dateFmt = remember { SimpleDateFormat("MMM dd, HH:mm", Locale.getDefault()) }
@@ -232,6 +232,7 @@ fun AppDetailScreen(
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             ExpressiveAppAvatar(
                                 packageId = app.id,
+                                revision = (app.installedReleaseVersionCode ?: 0L) xor app.lastUpdatedEpochMs,
                                 appName = app.name,
                                 hasUpdate = app.hasUpdate,
                                 isSelected = false,
@@ -398,7 +399,7 @@ fun AppDetailScreen(
                                                 onClick = {
                                                     scope.launch {
                                                         when {
-                                                            app.hasUpdate || app.installedVersion.isBlank() -> {
+                                                            !app.trackOnly && (app.hasUpdate || app.installedVersion.isBlank()) -> {
                                                                 val targetUrl = if (app.matchedApkUrl.isBlank()) {
                                                                     AppRepository.checkSingleApp(app.id).getOrNull()?.matchedApkUrl.orEmpty()
                                                                 } else {
@@ -427,7 +428,7 @@ fun AppDetailScreen(
                                             ) {
                                                 Icon(
                                                     imageVector = when {
-                                                        app.hasUpdate || app.installedVersion.isBlank() -> Icons.Rounded.Download
+                                                        !app.trackOnly && (app.hasUpdate || app.installedVersion.isBlank()) -> Icons.Rounded.Download
                                                         else -> Icons.Rounded.Refresh
                                                     },
                                                     contentDescription = null,
@@ -436,6 +437,7 @@ fun AppDetailScreen(
                                                 Spacer(Modifier.width(8.dp))
                                                 Text(
                                                     text = when {
+                                                        app.trackOnly -> stringResource(R.string.apps_check_release)
                                                         app.installedVersion.isBlank() -> stringResource(R.string.apps_install)
                                                         app.hasUpdate -> stringResource(R.string.apps_update)
                                                         else -> stringResource(R.string.apps_check_release)
@@ -471,6 +473,7 @@ fun AppDetailScreen(
                                     ) {
                                         DropdownMenuItem(
                                             text = { Text("Force Reinstall") },
+                                            enabled = !app.trackOnly,
                                             leadingIcon = { Icon(Icons.Rounded.Bolt, contentDescription = null) },
                                             onClick = {
                                                 showSplitMenu = false
@@ -740,7 +743,7 @@ fun AppDetailScreen(
                                             }
                                             Spacer(Modifier.width(8.dp))
                                             OutlinedButton(
-                                                enabled = !isBusy,
+                                                enabled = !isBusy && !app.trackOnly,
                                                 onClick = {
                                                     scope.launch {
                                                         AppRepository.downloadAndInstallAppSilently(app.id, asset.url)

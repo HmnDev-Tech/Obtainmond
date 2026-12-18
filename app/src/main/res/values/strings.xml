@@ -79,4 +79,13 @@
     <string name="source_added_check_failed">Added %1$s. Release check failed: %2$s</string>
     <string name="credential_save_failed">Could not save the credential securely.</string>
     <string name="configuration_import_failed">Could not import the configuration.</string>
+    <string name="refresh_complete">Update check completed</string>
+    <string name="refresh_failed">Could not complete update check</string>
+    <string name="lab_update_integrity">Update integrity &amp; scheduling</string>
+    <string name="lab_require_digest">Require release SHA-256</string>
+    <string name="lab_require_digest_summary">Block installation without a matching checksum provided by release metadata.</string>
+    <string name="lab_deep_direct">Deep checks for direct APK links</string>
+    <string name="lab_deep_direct_summary">Hash direct APK downloads to detect changes even when the URL stays the same. Uses more data.</string>
+    <string name="lab_charging_only">Auto-update while charging</string>
+    <string name="lab_charging_only_summary">Defer automatic checks and installation until the device is charging.</string>
 </resources>

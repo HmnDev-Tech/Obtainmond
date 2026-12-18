@@ -7,6 +7,8 @@ pub struct ApkCandidateInput {
     pub url: String,
     #[serde(default)]
     pub size: u64,
+    #[serde(default)]
+    pub sha256: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -178,12 +180,12 @@ pub fn select_best_apk(req: &ApkSelectionRequest) -> ApkSelectionResponse {
             }
         }
 
-        // Penalize debug builds unless requested or previously debug
-        if name_lower.contains("debug") && !prev_lower.contains("debug") {
+        // The explicit exclusion setting is a hard filter, not a ranking hint.
+        if name_lower.contains("debug") {
             if req.exclude_debug {
-                score -= 1500;
-                reasons.push("penalized debug variant".to_string());
-            } else {
+                continue;
+            }
+            if !prev_lower.contains("debug") {
                 score -= 400;
             }
         }
@@ -312,16 +314,19 @@ mod tests {
                     name: "app-x86_64-release.apk".to_string(),
                     url: "https://ex.com/x86_64.apk".to_string(),
                     size: 10,
+                    sha256: String::new(),
                 },
                 ApkCandidateInput {
                     name: "app-universal-release.apk".to_string(),
                     url: "https://ex.com/univ.apk".to_string(),
                     size: 10,
+                    sha256: String::new(),
                 },
                 ApkCandidateInput {
                     name: "app-arm64-v8a-release.apk".to_string(),
                     url: "https://ex.com/arm64.apk".to_string(),
                     size: 10,
+                    sha256: String::new(),
                 },
             ],
             device_abis: vec!["arm64-v8a".to_string(), "armeabi-v7a".to_string()],
@@ -343,6 +348,7 @@ mod tests {
                 name: "app-x86_64-release.apk".to_string(),
                 url: "https://example.com/app-x86_64-release.apk".to_string(),
                 size: 10,
+                sha256: String::new(),
             }],
             device_abis: vec!["arm64-v8a".to_string()],
             installed_abi: "x86_64".to_string(),
@@ -371,16 +377,19 @@ mod tests {
                     name: "app-v1.0-source.zip".to_string(),
                     url: "https://ex.com/src.zip".to_string(),
                     size: 10,
+                    sha256: String::new(),
                 },
                 ApkCandidateInput {
                     name: "app-release.apks.sha256".to_string(),
                     url: "https://ex.com/sum".to_string(),
                     size: 10,
+                    sha256: String::new(),
                 },
                 ApkCandidateInput {
                     name: "app-arm64-release.xapk".to_string(),
                     url: "https://ex.com/app.xapk".to_string(),
                     size: 10,
+                    sha256: String::new(),
                 },
             ],
             device_abis: vec!["arm64-v8a".to_string()],

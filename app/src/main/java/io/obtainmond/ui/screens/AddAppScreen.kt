@@ -98,6 +98,7 @@ private val SUPPORTED_SOURCES = listOf(
 @Composable
 fun AddAppScreen(
     initialSharedUrl: String,
+    initialSharedUrlEventId: Long = 0L,
     settings: ObtainmondSettings,
     bottomPadding: Dp,
     onAdded: () -> Unit
@@ -106,7 +107,7 @@ fun AddAppScreen(
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
 
-    var urlInput by rememberSaveable(initialSharedUrl) { mutableStateOf(initialSharedUrl) }
+    var urlInput by rememberSaveable(initialSharedUrl, initialSharedUrlEventId) { mutableStateOf(initialSharedUrl) }
     var customName by rememberSaveable { mutableStateOf("") }
     var customPkgId by rememberSaveable { mutableStateOf("") }
     var apkRegexFilter by rememberSaveable { mutableStateOf("") }
