@@ -139,6 +139,7 @@ fun AppsDashboardScreen(
     onSelectAll: (List<String>) -> Unit,
     onClearSelection: () -> Unit,
     onRefreshAll: () -> Unit,
+    onUpdateAll: () -> Unit,
     onJumpToAdd: () -> Unit
 ) {
     val context = LocalContext.current
@@ -225,7 +226,7 @@ fun AppsDashboardScreen(
         }
     }
 
-    val updatesReadyCount = remember(apps) { apps.count { it.hasUpdate } }
+    val updatesReadyCount = remember(apps) { apps.count { it.readyForBatchUpdate } }
     val needsAttentionCount = remember(apps) { apps.count { it.needsAttention } }
     val activeFilterCount = listOf(
         statusFilter != "All",
@@ -444,7 +445,7 @@ fun AppsDashboardScreen(
                             )
                         }
                         ExpressiveButton(
-                            onClick = onRefreshAll,
+                            onClick = onUpdateAll,
                             contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp)
                         ) {
                             Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -1246,7 +1247,7 @@ private fun ObtainiumAppRow(
                 Spacer(Modifier.height(3.dp))
                 val instVer = app.installedVersion.ifBlank { stringResource(R.string.apps_not_installed) }
                 val versionLine = when {
-                    app.installedVersion.isBlank() && app.latestVersion.isNotBlank() ->
+                    (app.trackOnly || app.installedVersion.isBlank()) && app.latestVersion.isNotBlank() ->
                         stringResource(R.string.apps_latest_version, app.latestVersion)
                     app.hasUpdate -> stringResource(R.string.apps_version_change, instVer, app.latestVersion)
                     else -> instVer

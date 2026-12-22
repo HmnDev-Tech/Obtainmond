@@ -96,6 +96,9 @@ data class TrackedApp(
     val needsAttention: Boolean
         get() = errorCategory.isNotBlank() || lastError.isNotBlank()
 
+    val readyForBatchUpdate: Boolean
+        get() = hasUpdate && !isFrozen && !needsAttention && matchedApkUrl.isNotBlank()
+
     val hasUpdate: Boolean
         get() {
             if (trackOnly || latestVersion.isBlank() || installedVersion.isBlank()) return false

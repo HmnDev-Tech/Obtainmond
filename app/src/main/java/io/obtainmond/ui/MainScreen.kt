@@ -160,16 +160,22 @@ fun ObtainmondRootApp(sharedUrlFromIntent: String? = null, sharedUrlEventId: Lon
         }
     }
 
-    fun triggerSyncAll() {
+    fun triggerSyncAll(updateReady: Boolean = false) {
         if (isRefreshingAll) return
         isRefreshingAll = true
         scope.launch {
             try {
-                AppRepository.refreshAllAndAutoUpdate(
-                    autoInstallUpdates = false,
-                    isBackgroundWorker = false
-                )
-                Toast.makeText(context, R.string.refresh_complete, Toast.LENGTH_SHORT).show()
+                if (updateReady) {
+                    val targets = apps.filter { it.readyForBatchUpdate }.map { it.id }.toSet()
+                    val count = AppRepository.batchUpdateApps(targets, updatesOnly = true)
+                    Toast.makeText(context, context.getString(R.string.batch_updated_count, count), Toast.LENGTH_SHORT).show()
+                } else {
+                    AppRepository.refreshAllAndAutoUpdate(
+                        autoInstallUpdates = false,
+                        isBackgroundWorker = false
+                    )
+                    Toast.makeText(context, R.string.refresh_complete, Toast.LENGTH_SHORT).show()
+                }
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -402,6 +408,7 @@ fun ObtainmondRootApp(sharedUrlFromIntent: String? = null, sharedUrlEventId: Lon
                                                             onSelectAll = { ids -> selectedAppIds = ids.toSet() },
                                                             onClearSelection = { selectedAppIds = emptySet() },
                                                             onRefreshAll = { triggerSyncAll() },
+                                                            onUpdateAll = { triggerSyncAll(updateReady = true) },
                                                             onJumpToAdd = {
                                                                 scope.launch {
                                                                     pagerState.animateScrollToPage(page = 1)
@@ -452,6 +459,7 @@ fun ObtainmondRootApp(sharedUrlFromIntent: String? = null, sharedUrlEventId: Lon
                                                     onSelectAll = { ids -> selectedAppIds = ids.toSet() },
                                                     onClearSelection = { selectedAppIds = emptySet() },
                                                     onRefreshAll = { triggerSyncAll() },
+                                                    onUpdateAll = { triggerSyncAll(updateReady = true) },
                                                     onJumpToAdd = {
                                                         scope.launch {
                                                             pagerState.animateScrollToPage(

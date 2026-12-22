@@ -811,11 +811,14 @@ object AppRepository {
         }
     }
 
-    suspend fun batchUpdateApps(appIds: Set<String>): Int = withContext(Dispatchers.IO) {
+    suspend fun batchUpdateApps(appIds: Set<String>, updatesOnly: Boolean = false): Int = withContext(Dispatchers.IO) {
         var count = 0
         for (id in appIds) {
             val refreshed = checkSingleApp(id).getOrNull() ?: continue
-            if ((refreshed.hasUpdate || refreshed.installedVersion.isBlank()) && refreshed.matchedApkUrl.isNotBlank()) {
+            if (refreshed.trackOnly || refreshed.needsAttention || (updatesOnly && refreshed.isFrozen)) continue
+            if ((refreshed.hasUpdate || (!updatesOnly && refreshed.installedVersion.isBlank())) &&
+                refreshed.matchedApkUrl.isNotBlank()
+            ) {
                 if (downloadAndInstallAppSilently(refreshed.id, onlyIfNeeded = true)) {
                     count++
                 }
@@ -1054,7 +1057,9 @@ object AppRepository {
         val chosenAsset = parsed.apkAssets.firstOrNull { it.url == selection.selectedUrl }
         val artifactIdentity = when {
             selection.selectedUrl.isBlank() -> ""
-            desc.sourceType == "DIRECT_APK" -> resolveDirectArtifactIdentity(selection.selectedUrl, currentSettings.labDeepDirectChecks)
+            desc.sourceType == "DIRECT_APK" -> resolveDirectArtifactIdentity(
+                selection.selectedUrl, currentSettings.labDeepDirectChecks, app.trackOnly
+            )
             desc.sourceType == "RUSTORE" -> "rustore:${selection.selectedName}"
             chosenAsset?.sha256?.isNotBlank() == true -> "sha256:${chosenAsset.sha256}"
             else -> ""
@@ -1079,17 +1084,18 @@ object AppRepository {
         applyFolderRules(updated, currentSettings.folderRules)
     }
 
-    private suspend fun resolveDirectArtifactIdentity(url: String, forceDigest: Boolean): String {
+    private suspend fun resolveDirectArtifactIdentity(url: String, forceDigest: Boolean, metadataOnly: Boolean): String {
         val requestUrl = url.toHttpUrlOrNull()?.takeIf { it.isHttps && it.username.isEmpty() && it.password.isEmpty() }
             ?: error("Direct package sources must use HTTPS.")
         val directContext = currentCoroutineContext()
-        if (!forceDigest) {
+        if (metadataOnly || !forceDigest) {
             val etag = runCatching {
                 httpClient.newCall(Request.Builder().url(requestUrl).head().build()).execute().use { response ->
                     if (response.isSuccessful) strongEntityTag(response.header("ETag")) else null
                 }
             }.getOrNull()
             if (etag != null) return "etag:$etag"
+            if (metadataOnly) return ""
         }
         directContext.ensureActive()
         return httpClient.newCall(Request.Builder().url(requestUrl).build()).execute().use { response ->

@@ -262,6 +262,7 @@ fun ObtainedLabsScreen(
                             }
                         }
                         ExpressiveTonalButton(
+                            enabled = settings.zeroTouchBackgroundUpdate,
                             onClick = {
                                 AutoUpdateWorker.triggerImmediateBackgroundCheck(context)
                                 Toast.makeText(context, "Dispatched background check worker", Toast.LENGTH_SHORT).show()

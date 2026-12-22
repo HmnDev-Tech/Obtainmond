@@ -416,7 +416,13 @@ fun AppDetailScreen(
                                                                 Toast.makeText(
                                                                     context,
                                                                     res.fold(
-                                                                        onSuccess = { if (it.hasUpdate) "Update v${it.latestVersion} available" else "Already up to date" },
+                                                                        onSuccess = {
+                                                                            when {
+                                                                                it.trackOnly -> context.getString(R.string.apps_latest_version, it.latestVersion)
+                                                                                it.hasUpdate -> "Update v${it.latestVersion} available"
+                                                                                else -> "Already up to date"
+                                                                            }
+                                                                        },
                                                                         onFailure = { "Check failed: ${it.message}" }
                                                                     ),
                                                                     Toast.LENGTH_SHORT

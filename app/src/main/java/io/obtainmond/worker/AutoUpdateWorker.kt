@@ -140,7 +140,11 @@ class AutoUpdateWorker(
 
             val request = OneTimeWorkRequestBuilder<AutoUpdateWorker>()
                 .setConstraints(constraints)
-                .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
+                .apply {
+                    if (!settings.labChargingOnlyUpdates) {
+                        setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
+                    }
+                }
                 .build()
 
             WorkManager.getInstance(context).enqueueUniqueWork(

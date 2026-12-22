@@ -88,4 +88,5 @@
     <string name="lab_deep_direct_summary">Hash direct APK downloads to detect changes even when the URL stays the same. Uses more data.</string>
     <string name="lab_charging_only">Auto-update while charging</string>
     <string name="lab_charging_only_summary">Defer automatic checks and installation until the device is charging.</string>
+    <string name="batch_updated_count">Apps updated: %1$d</string>
 </resources>

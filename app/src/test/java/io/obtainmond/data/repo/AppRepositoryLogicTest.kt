@@ -69,6 +69,19 @@ class AppRepositoryLogicTest {
     }
 
     @Test
+    fun batchUpdateRequiresAnInstallableUpdate() {
+        val app = TrackedApp(id = "org.example.app", name = "Example", url = "https://example.com",
+            installedVersion = "1.0", latestVersion = "2.0", matchedApkUrl = "https://example.com/app.apk")
+        assertTrue(app.readyForBatchUpdate)
+        assertFalse(app.copy(installedVersion = "").readyForBatchUpdate)
+        assertFalse(app.copy(isFrozen = true).readyForBatchUpdate)
+        assertFalse(app.copy(trackOnly = true).readyForBatchUpdate)
+        assertFalse(app.copy(lastError = "Unavailable").readyForBatchUpdate)
+        assertFalse(app.copy(matchedApkUrl = "").readyForBatchUpdate)
+        assertFalse(app.copy(skippedVersion = "2.0").readyForBatchUpdate)
+    }
+
+    @Test
     fun duplicateBuildCheckUsesApkMetadataInsteadOfReleaseTag() {
         assertTrue(AppRepository.matchesInstalledBuild("3.14.4", 199, "3.14.4", 199))
         assertFalse(AppRepository.matchesInstalledBuild("3.14.4", 199, "3.14.4", 200))
