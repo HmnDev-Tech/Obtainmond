@@ -1559,7 +1559,8 @@ mod tests {
             "https://sourceforge.net/projects/foo",
         )
         .unwrap();
-        assert_eq!(sf.version, "3.4.1-arm64");
+        assert_eq!(sf.version, "3.4.1");
+        assert_eq!(sf.apk_assets[0].name, "Foo-3.4.1-arm64.apk");
         assert!(sf.apk_assets[0].url.ends_with(".apk/download"));
 
         let jenkins_json = r#"{"number":42,"fullDisplayName":"Nightly #42","timestamp":1700000000,"url":"https://ci.example.org/job/App/42/","artifacts":[{"fileName":"app-1.8.0-release.apk","relativePath":"app/build/outputs/apk/app-1.8.0-release.apk"}]}"#;
@@ -1572,6 +1573,19 @@ mod tests {
         .unwrap();
         assert_eq!(jk.version, "1.8.0");
         assert_eq!(jk.apk_assets[0].url, "https://ci.example.org/job/App/42/artifact/app/build/outputs/apk/app-1.8.0-release.apk");
+    }
+
+    #[test]
+    fn html_selects_one_release_with_all_of_its_abi_variants() {
+        let html = r#"
+            <a href="app-2.3.4.8-arm64.apk">Old</a>
+            <a href="app-2.3.4.9-arm64.apk">ARM</a>
+            <a href="app-2.3.4.9-x86_64.apk">Intel</a>
+        "#;
+        let release = parse_release_payload("HTML", html, false, "https://example.org/").unwrap();
+        assert_eq!(release.version, "2.3.4.9");
+        assert_eq!(release.apk_assets.len(), 2);
+        assert!(release.apk_assets.iter().all(|apk| apk.name.contains("2.3.4.9")));
     }
 
     #[test]
