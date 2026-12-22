@@ -1,0 +1,104 @@
+name: Publish Obtainmond v2.5.3
+
+on:
+  push:
+    branches:
+      - release/publish-v2.5.3
+
+permissions:
+  actions: read
+  contents: write
+
+concurrency:
+  group: publish-obtainmond-v2.5.3
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == 'HmnDev-Tech/Obtainmond'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      BUILD_RUN: "51130254081"
+      BUILD_SHA: "da8d138f6443afdd0990157255e2bbe40917588b"
+      RELEASE_TAG: v2.5.3
+      PREVIOUS_TAG: v2.5.2
+    steps:
+      - name: Verify build, version and signing continuity
+        shell: bash
+        run: |
+          set -euo pipefail
+          repo="$GITHUB_REPOSITORY"
+          gh api "repos/$repo/actions/runs/$BUILD_RUN" | jq -e --arg sha "$BUILD_SHA" '.head_sha == $sha and .head_branch == "main" and .status == "completed" and .conclusion == "success"'
+          gh api "repos/$repo/actions/runs/$BUILD_RUN/artifacts" | jq -e '[.artifacts[] | select(.name=="obtainmond-release" and .expired==false)] | length == 1'
+          # Never overwrite an existing tag or release.
+          tags=$(gh api --paginate "repos/$repo/git/matching-refs/tags/$RELEASE_TAG" --jq '.[].ref')
+          if grep -Fxq "refs/tags/$RELEASE_TAG" <<< "$tags"; then
+            echo "Release tag already exists; stopping."
+            exit 1
+          fi
+          gh run download "$BUILD_RUN" --repo "$repo" --name obtainmond-release --dir new
+          gh release download "$PREVIOUS_TAG" --repo "$repo" --pattern 'Obtainmond-v2.5.2.apk' --dir previous
+          mapfile -t apks < <(find new -type f -name '*.apk')
+          test "${#apks[@]}" -eq 1
+          cp "${apks[0]}" "Obtainmond-$RELEASE_TAG.apk"
+          apk="Obtainmond-$RELEASE_TAG.apk"
+          old="previous/Obtainmond-v2.5.2.apk"
+          sdk="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          tools=$(find "$sdk/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)
+          test -x "$tools/apksigner"
+          test -x "$tools/aapt"
+          "$tools/apksigner" verify --print-certs "$old" > previous-cert.txt
+          "$tools/apksigner" verify --print-certs "$apk" > new-cert.txt
+          grep 'certificate SHA-256 digest:' previous-cert.txt | sort > previous-digests.txt
+          grep 'certificate SHA-256 digest:' new-cert.txt | sort > new-digests.txt
+          test -s new-digests.txt
+          diff -u previous-digests.txt new-digests.txt
+          "$tools/aapt" dump badging "$apk" > new-badging.txt
+          "$tools/aapt" dump badging "$old" > old-badging.txt
+          grep -Eq "^package: name='io.obtainmond' .*versionName='2\.5\.3'" new-badging.txt
+          new_code=$(sed -n "s/^package:.*versionCode='\([0-9]*\)'.*/\1/p" new-badging.txt)
+          old_code=$(sed -n "s/^package:.*versionCode='\([0-9]*\)'.*/\1/p" old-badging.txt)
+          test "$new_code" -gt "$old_code"
+          unzip -Z1 "$apk" > apk-entries.txt
+          for abi in arm64-v8a armeabi-v7a x86 x86_64; do
+            grep -Fxq "lib/$abi/libobtainmond_core.so" apk-entries.txt
+          done
+          echo "Verified version 2.5.3, versionCode $new_code (previous $old_code), four native ABIs, and unchanged signer."
+          sha256sum "$apk" > "$apk.sha256"
+          cat "$apk.sha256"
+      - name: Publish verified APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          apk="Obtainmond-$RELEASE_TAG.apk"
+          cat > release-notes.md <<'EOF'
+          ## Obtainmond v2.5.3
+
+          ### What's new
+          - Added Material 3 Expressive pull-to-refresh for checking tracked apps.
+          - Added three Labs options: Require Release SHA-256, Deep Direct APK Checks, and Auto-update While Charging.
+
+          ### Security and reliability
+          - Strengthened split APK signature and integrity checks and release checksum verification.
+          - Hardened GitHub mirror downloads and revalidated installation policies before installation.
+          - Improved version comparison, release asset selection, fixed direct APK detection and RuStore update detection.
+          - Improved background scheduling, rollback backup handling and event logging.
+          - Fixed charging-only scheduling, separated Update All from refresh, and prevented APK downloads during Track Only checks of direct links.
+          - Improved app icon refresh, font scaling, and shared URL handling.
+
+          ### Build verification
+          - Rust and Kotlin unit tests passed in GitHub Actions.
+          - Release APK is signed with the same certificate as v2.5.2.
+          - Verified all four supported Android ABIs and an increased version code.
+
+          Build: https://github.com/HmnDev-Tech/Obtainmond/actions/runs/51130254081
+          EOF
+          gh release create "$RELEASE_TAG" "$apk" "$apk.sha256" --repo "$GITHUB_REPOSITORY" --target "$BUILD_SHA" --title "Obtainmond $RELEASE_TAG" --notes-file release-notes.md --draft
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --pattern "$apk" --dir uploaded
+          cmp "$apk" "uploaded/$apk"
+          gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json tagName,isDraft,isPrerelease,url,assets
+          gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name | grep -Fx "$RELEASE_TAG"
+          gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG" --jq .object.sha | grep -Fx "$BUILD_SHA"
